@@ -25,6 +25,7 @@ struct Replacement {
     file: String,
 }
 
+#[derive(Debug)]
 pub(crate) struct LoadedPack {
     pub name: String,
     pub replacements: HashMap<String, (String, Vec<u8>)>,
@@ -178,4 +179,148 @@ pub(crate) fn load(path: &Path, expected_backend: &str) -> Result<LoadedPack, St
         name: manifest.name,
         replacements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zip::write::SimpleFileOptions;
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Archive(PathBuf);
+
+    impl Archive {
+        fn new(entries: &[(&str, &[u8])]) -> Self {
+            let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rusty-blox-shaderpack-{}-{sequence}.zip",
+                std::process::id()
+            ));
+            let file = std::fs::File::create(&path).expect("create test archive");
+            let mut writer = zip::ZipWriter::new(file);
+            for (name, bytes) in entries {
+                writer
+                    .start_file(*name, SimpleFileOptions::default())
+                    .expect("start test entry");
+                writer.write_all(bytes).expect("write test entry");
+            }
+            writer.finish().expect("finish test archive");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Archive {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn manifest(backend: &str, replacements: &str) -> Vec<u8> {
+        format!(
+            r#"{{"format_version":1,"name":"test","backend":"{backend}","replacements":[{replacements}]}}"#
+        )
+        .into_bytes()
+    }
+
+    const REPLACEMENT: &[u8] =
+        br#"{"original":"0123456789abcdef","stage":"vertex","file":"replacement.glsl"}"#;
+
+    #[test]
+    fn loads_valid_glsl_pack_and_normalizes_digest() {
+        let archive = Archive::new(&[
+            (
+                "shaderpack.json",
+                &manifest("opengl", std::str::from_utf8(REPLACEMENT).unwrap()),
+            ),
+            ("replacement.glsl", b"void main() {}"),
+        ]);
+        let loaded = load(archive.path(), "opengl").expect("valid pack loads");
+        assert_eq!(loaded.name, "test");
+        assert_eq!(loaded.replacements["0123456789abcdef"].0, "vertex");
+        assert_eq!(loaded.replacements["0123456789abcdef"].1, b"void main() {}");
+    }
+
+    #[test]
+    fn rejects_backend_stage_duplicate_and_missing_file() {
+        let backend = Archive::new(&[("shaderpack.json", &manifest("vulkan", ""))]);
+        assert!(
+            load(backend.path(), "opengl")
+                .unwrap_err()
+                .contains("backend")
+        );
+
+        let stage = Archive::new(&[(
+            "shaderpack.json",
+            &manifest(
+                "opengl",
+                r#"{"original":"0123456789abcdef","stage":"raygen","file":"x"}"#,
+            ),
+        )]);
+        assert!(load(stage.path(), "opengl").unwrap_err().contains("stage"));
+
+        let duplicate = format!(
+            "{},{}",
+            std::str::from_utf8(REPLACEMENT).unwrap(),
+            std::str::from_utf8(REPLACEMENT).unwrap()
+        );
+        let duplicate = Archive::new(&[
+            ("shaderpack.json", &manifest("opengl", &duplicate)),
+            ("replacement.glsl", b"x"),
+        ]);
+        assert!(
+            load(duplicate.path(), "opengl")
+                .unwrap_err()
+                .contains("duplicate")
+        );
+
+        let missing = Archive::new(&[(
+            "shaderpack.json",
+            &manifest("opengl", std::str::from_utf8(REPLACEMENT).unwrap()),
+        )]);
+        assert!(
+            load(missing.path(), "opengl")
+                .unwrap_err()
+                .contains("missing replacement file")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_archives_and_manifests() {
+        let path =
+            std::env::temp_dir().join(format!("rusty-blox-malformed-{}.zip", std::process::id()));
+        std::fs::write(&path, b"not a zip archive").expect("write malformed archive");
+        assert!(load(&path, "opengl").unwrap_err().contains("invalid ZIP"));
+        let _ = std::fs::remove_file(&path);
+
+        let invalid = Archive::new(&[("shaderpack.json", b"{not json")]);
+        assert!(
+            load(invalid.path(), "opengl")
+                .unwrap_err()
+                .contains("invalid shaderpack.json")
+        );
+    }
+
+    #[test]
+    fn rejects_replacement_over_size_limit() {
+        let archive = Archive::new(&[
+            (
+                "shaderpack.json",
+                &manifest("opengl", std::str::from_utf8(REPLACEMENT).unwrap()),
+            ),
+            ("replacement.glsl", &vec![b'x'; 32 * 1024 * 1024 + 1]),
+        ]);
+        assert!(
+            load(archive.path(), "opengl")
+                .unwrap_err()
+                .contains("invalid size")
+        );
+    }
 }

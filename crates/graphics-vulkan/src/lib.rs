@@ -38,7 +38,7 @@ pub fn set_shader_capture_enabled(enabled: bool) {
 }
 
 /// Replace Vulkan SPIR-V by the digest of the shader Roblox originally requested.
-pub fn set_shader_replacements(replacements: Vec<(String, Vec<u8>)>) {
+pub fn set_shader_replacements(replacements: Vec<(String, String, Vec<u8>)>) {
     dispatch::set_shader_replacements(replacements);
 }
 

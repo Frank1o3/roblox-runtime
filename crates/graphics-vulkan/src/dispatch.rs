@@ -27,20 +27,28 @@ static HOST_CMD_DISPATCH: AtomicUsize = AtomicUsize::new(0);
 static HOST_QUEUE_SUBMIT: AtomicUsize = AtomicUsize::new(0);
 static HOST_QUEUE_SUBMIT2: AtomicUsize = AtomicUsize::new(0);
 static SHADER_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+static SHADER_REPLACEMENTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRACKING_LIMIT_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 static SHADER_CAPTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static OPENGL_CAPTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static PIPELINE_CAPTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static SHADER_CAPTURE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static PIPELINE_CAPTURE_RUN_ID: OnceLock<String> = OnceLock::new();
 static SHADER_MODULES: OnceLock<Mutex<HashMap<u64, ShaderModuleRecord>>> = OnceLock::new();
-static SHADER_REPLACEMENTS: OnceLock<RwLock<HashMap<String, Vec<u8>>>> = OnceLock::new();
+static SHADER_REPLACEMENTS: OnceLock<RwLock<HashMap<String, HashMap<String, Vec<u8>>>>> =
+    OnceLock::new();
 static COMMAND_BUFFER_USAGE: OnceLock<Mutex<HashMap<u64, CommandBufferUsage>>> = OnceLock::new();
 static PIPELINE_USAGE: OnceLock<Mutex<HashMap<u64, PipelineUsage>>> = OnceLock::new();
 static PIPELINE_USAGE_SUBMITS: AtomicUsize = AtomicUsize::new(0);
 static PIPELINE_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 static OPENGL_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone)]
+const MAX_TRACKED_SHADER_MODULES: usize = 4096;
+const MAX_TRACKED_COMMAND_BUFFERS: usize = 1024;
+const MAX_TRACKED_PIPELINES_PER_COMMAND_BUFFER: usize = 64;
+const MAX_TRACKED_PIPELINES: usize = 4096;
+
+#[derive(Clone, Default)]
 struct ShaderModuleRecord {
     digest: String,
     file_name: Option<String>,
@@ -71,9 +79,24 @@ pub(crate) fn set_shader_capture_dir(path: &Path) {
 
 pub(crate) fn set_shader_capture_enabled(enabled: bool) {
     if !enabled {
+        SHADER_CAPTURE_ENABLED.store(false, Ordering::Relaxed);
         flush_pipeline_usage("capture_disabled");
+        if let Some(states) = COMMAND_BUFFER_USAGE.get() {
+            states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        if let Some(usage) = PIPELINE_USAGE.get() {
+            usage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        PIPELINE_USAGE_SUBMITS.store(0, Ordering::Relaxed);
+    } else {
+        SHADER_CAPTURE_ENABLED.store(true, Ordering::Relaxed);
     }
-    SHADER_CAPTURE_ENABLED.store(enabled, Ordering::Relaxed);
     eprintln!(
         "[graphics] shader capture {}",
         if enabled { "enabled" } else { "disabled" }
@@ -84,8 +107,12 @@ pub(crate) fn shader_capture_enabled() -> bool {
     SHADER_CAPTURE_ENABLED.load(Ordering::Relaxed)
 }
 
-pub(crate) fn set_shader_replacements(replacements: Vec<(String, Vec<u8>)>) {
-    let map = replacements.into_iter().collect();
+pub(crate) fn set_shader_replacements(replacements: Vec<(String, String, Vec<u8>)>) {
+    let mut map = HashMap::<String, HashMap<String, Vec<u8>>>::new();
+    for (digest, stage, bytes) in replacements {
+        map.entry(digest).or_default().insert(stage, bytes);
+    }
+    SHADER_REPLACEMENTS_ACTIVE.store(!map.is_empty(), Ordering::Relaxed);
     *SHADER_REPLACEMENTS
         .get_or_init(|| RwLock::new(HashMap::new()))
         .write()
@@ -332,7 +359,11 @@ extern "system" fn create_shader_module(
         let create_info = unsafe { &*info };
         let byte_len = create_info.code_size;
         let code = create_info.p_code;
-        if !code.is_null() && byte_len >= 4 && byte_len % 4 == 0 {
+        if !code.is_null()
+            && byte_len >= 4
+            && byte_len % 4 == 0
+            && (capture_enabled || SHADER_REPLACEMENTS_ACTIVE.load(Ordering::Relaxed))
+        {
             // SAFETY: p_code points to code_size bytes of SPIR-V for this call.
             let bytes = unsafe { std::slice::from_raw_parts(code.cast::<u8>(), byte_len) };
             // SPIR-V modules are little-endian words; reject unexpected payloads rather than
@@ -343,17 +374,30 @@ extern "system" fn create_shader_module(
                     module_record =
                         Some((bytes.to_vec(), digest.clone(), create_info.flags.as_raw()));
                 }
-                let replacement = SHADER_REPLACEMENTS
-                    .get_or_init(|| RwLock::new(HashMap::new()))
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&digest)
-                    .filter(|replacement| {
-                        replacement.len() >= 4
-                            && replacement.len() % 4 == 0
-                            && replacement.starts_with(&[0x03, 0x02, 0x23, 0x07])
-                    })
-                    .cloned();
+                let replacement = if SHADER_REPLACEMENTS_ACTIVE.load(Ordering::Relaxed) {
+                    let entry_stages = spirv_entry_stages(bytes);
+                    let replacements = SHADER_REPLACEMENTS
+                        .get_or_init(|| RwLock::new(HashMap::new()))
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    replacements
+                        .get(&digest)
+                        .and_then(|by_stage| {
+                            entry_stages.iter().find_map(|stage| {
+                                by_stage
+                                    .get(*stage)
+                                    .filter(|_| replacement_stage_matches(stage, &entry_stages))
+                            })
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                let replacement = replacement.filter(|replacement| {
+                    replacement.len() >= 4
+                        && replacement.len() % 4 == 0
+                        && replacement.starts_with(&[0x03, 0x02, 0x23, 0x07])
+                });
                 if let Some(replacement) = replacement {
                     let words = replacement
                         .chunks_exact(4)
@@ -389,14 +433,13 @@ extern "system" fn create_shader_module(
         let file_name = save_shader_module(&bytes, flags, &digest);
         let modules = SHADER_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut modules) = modules.lock() {
-            modules.insert(
-                handle,
-                ShaderModuleRecord {
+            if let Some(record) = bounded_entry(&mut modules, handle, MAX_TRACKED_SHADER_MODULES) {
+                *record = ShaderModuleRecord {
                     digest,
                     file_name,
                     byte_len: bytes.len(),
-                },
-            );
+                };
+            }
         }
     }
     result
@@ -409,6 +452,118 @@ fn shader_digest(bytes: &[u8]) -> String {
             (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
         })
     )
+}
+
+fn bounded_entry<K, V>(map: &mut HashMap<K, V>, key: K, limit: usize) -> Option<&mut V>
+where
+    K: Eq + std::hash::Hash,
+    V: Default,
+{
+    if !map.contains_key(&key) && map.len() >= limit {
+        if !TRACKING_LIMIT_WARNING_EMITTED.swap(true, Ordering::Relaxed) {
+            eprintln!("[graphics] Vulkan capture tracking reached its memory limit");
+        }
+        return None;
+    }
+    Some(map.entry(key).or_default())
+}
+
+/// Read only OpEntryPoint execution models. This is a stage compatibility check,
+/// not full SPIR-V validation; the Vulkan driver remains responsible for validating
+/// module structure and interfaces.
+fn spirv_entry_stages(bytes: &[u8]) -> Vec<&'static str> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || !bytes.starts_with(&[0x03, 0x02, 0x23, 0x07]) {
+        return Vec::new();
+    }
+    let word = |index: usize| {
+        let start = index * 4;
+        u32::from_le_bytes(bytes[start..start + 4].try_into().ok()?).into()
+    };
+    let word_count = bytes.len() / 4;
+    let mut cursor = 5usize;
+    let mut stages = Vec::new();
+    while cursor < word_count {
+        let Some(instruction) = word(cursor) else {
+            return Vec::new();
+        };
+        let count = (instruction >> 16) as usize;
+        let opcode = instruction as u16;
+        if count == 0 || cursor.saturating_add(count) > word_count {
+            return Vec::new();
+        }
+        if opcode == 15 && count >= 4 {
+            let Some(model) = word(cursor + 1) else {
+                return Vec::new();
+            };
+            let stage = match model {
+                0 => Some("vertex"),
+                1 => Some("tessellation_control"),
+                2 => Some("tessellation_evaluation"),
+                3 => Some("geometry"),
+                4 => Some("fragment"),
+                5 => Some("compute"),
+                _ => None,
+            };
+            if let Some(stage) = stage {
+                if !stages.contains(&stage) {
+                    stages.push(stage);
+                }
+            }
+        }
+        cursor += count;
+    }
+    stages
+}
+
+fn replacement_stage_matches(stage: &str, entry_stages: &[&str]) -> bool {
+    entry_stages.contains(&stage)
+}
+
+#[cfg(test)]
+mod shader_stage_tests {
+    use super::{bounded_entry, spirv_entry_stages};
+
+    fn module(models: &[u32]) -> Vec<u8> {
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 2, 0];
+        for model in models {
+            // OpEntryPoint, execution model, result id, and a NUL-terminated name.
+            words.extend([0x0004_000f, *model, 1, 0]);
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn identifies_declared_execution_stages() {
+        assert_eq!(spirv_entry_stages(&module(&[0, 4])), ["vertex", "fragment"]);
+    }
+
+    #[test]
+    fn malformed_instruction_stream_cannot_match_a_stage() {
+        let mut bytes = module(&[5]);
+        bytes[20..24].copy_from_slice(&0x0000_000f_u32.to_le_bytes());
+        assert!(spirv_entry_stages(&bytes).is_empty());
+    }
+
+    #[test]
+    fn rejects_non_spirv_and_short_modules() {
+        assert!(spirv_entry_stages(&[0, 0, 0, 0]).is_empty());
+        assert!(spirv_entry_stages(&module(&[5])[..16]).is_empty());
+    }
+
+    #[test]
+    fn replacement_requires_digest_stage_pair_to_match() {
+        let stages = spirv_entry_stages(&module(&[4]));
+        assert!(super::replacement_stage_matches("fragment", &stages));
+        assert!(!super::replacement_stage_matches("vertex", &stages));
+    }
+
+    #[test]
+    fn tracking_maps_accept_existing_keys_but_refuse_growth_past_limit() {
+        let mut map = std::collections::HashMap::from([(1, 10)]);
+        *bounded_entry(&mut map, 1, 1).expect("existing entry remains available") = 11;
+        assert!(bounded_entry(&mut map, 2, 1).is_none());
+        assert_eq!(map, [(1, 11)].into());
+    }
 }
 
 pub(crate) fn capture_gl_shader_source(shader: u32, shader_type: u32, source: &[u8]) {
@@ -597,11 +752,19 @@ extern "system" fn begin_command_buffer(
     // SAFETY: arguments are forwarded unchanged under Vulkan's command contract.
     let result = unsafe { function(command_buffer, info) };
     if result == vk::Result::SUCCESS && SHADER_CAPTURE_ENABLED.load(Ordering::Relaxed) {
-        COMMAND_BUFFER_USAGE
+        let mut states = COMMAND_BUFFER_USAGE
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(command_buffer.as_raw(), CommandBufferUsage::default());
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = bounded_entry(
+            &mut states,
+            command_buffer.as_raw(),
+            MAX_TRACKED_COMMAND_BUFFERS,
+        ) {
+            state.graphics_pipeline = 0;
+            state.compute_pipeline = 0;
+            state.by_pipeline.clear();
+        }
     }
     result
 }
@@ -628,7 +791,13 @@ extern "system" fn cmd_bind_pipeline(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = states.entry(command_buffer.as_raw()).or_default();
+    let Some(state) = bounded_entry(
+        &mut states,
+        command_buffer.as_raw(),
+        MAX_TRACKED_COMMAND_BUFFERS,
+    ) else {
+        return;
+    };
     match bind_point {
         vk::PipelineBindPoint::GRAPHICS => state.graphics_pipeline = pipeline.as_raw(),
         vk::PipelineBindPoint::COMPUTE => state.compute_pipeline = pipeline.as_raw(),
@@ -755,14 +924,24 @@ fn record_graphics_draw(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = states.entry(command_buffer.as_raw()).or_default();
+    let Some(state) = bounded_entry(
+        &mut states,
+        command_buffer.as_raw(),
+        MAX_TRACKED_COMMAND_BUFFERS,
+    ) else {
+        return;
+    };
     if state.graphics_pipeline == 0 {
         return;
     }
-    let usage = state
-        .by_pipeline
-        .entry(state.graphics_pipeline)
-        .or_default();
+    let pipeline = state.graphics_pipeline;
+    let Some(usage) = bounded_entry(
+        &mut state.by_pipeline,
+        pipeline,
+        MAX_TRACKED_PIPELINES_PER_COMMAND_BUFFER,
+    ) else {
+        return;
+    };
     if indexed {
         usage.indexed_draw_calls = usage
             .indexed_draw_calls
@@ -801,24 +980,52 @@ extern "system" fn cmd_execute_commands(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let secondary_usage = secondary
-        .iter()
-        .filter_map(|buffer| states.get(&buffer.as_raw()))
-        .map(|state| state.by_pipeline.clone())
-        .collect::<Vec<_>>();
-    let primary = states.entry(command_buffer.as_raw()).or_default();
-    for state in secondary_usage {
-        for (pipeline, counts) in state {
-            let target = primary.by_pipeline.entry(pipeline).or_default();
-            target.draw_calls = target.draw_calls.saturating_add(counts.draw_calls);
-            target.indexed_draw_calls = target
+    let mut secondary_usage = HashMap::<u64, PipelineUsage>::new();
+    for buffer in secondary {
+        let Some(state) = states.get(&buffer.as_raw()) else {
+            continue;
+        };
+        for (&pipeline, counts) in &state.by_pipeline {
+            let Some(total) = bounded_entry(
+                &mut secondary_usage,
+                pipeline,
+                MAX_TRACKED_PIPELINES_PER_COMMAND_BUFFER,
+            ) else {
+                continue;
+            };
+            total.draw_calls = total.draw_calls.saturating_add(counts.draw_calls);
+            total.indexed_draw_calls = total
                 .indexed_draw_calls
                 .saturating_add(counts.indexed_draw_calls);
-            target.dispatch_calls = target.dispatch_calls.saturating_add(counts.dispatch_calls);
-            target.vertices = target.vertices.saturating_add(counts.vertices);
-            target.indices = target.indices.saturating_add(counts.indices);
-            target.workgroups = target.workgroups.saturating_add(counts.workgroups);
+            total.dispatch_calls = total.dispatch_calls.saturating_add(counts.dispatch_calls);
+            total.vertices = total.vertices.saturating_add(counts.vertices);
+            total.indices = total.indices.saturating_add(counts.indices);
+            total.workgroups = total.workgroups.saturating_add(counts.workgroups);
         }
+    }
+    let Some(primary) = bounded_entry(
+        &mut states,
+        command_buffer.as_raw(),
+        MAX_TRACKED_COMMAND_BUFFERS,
+    ) else {
+        return;
+    };
+    for (pipeline, counts) in secondary_usage {
+        let Some(target) = bounded_entry(
+            &mut primary.by_pipeline,
+            pipeline,
+            MAX_TRACKED_PIPELINES_PER_COMMAND_BUFFER,
+        ) else {
+            continue;
+        };
+        target.draw_calls = target.draw_calls.saturating_add(counts.draw_calls);
+        target.indexed_draw_calls = target
+            .indexed_draw_calls
+            .saturating_add(counts.indexed_draw_calls);
+        target.dispatch_calls = target.dispatch_calls.saturating_add(counts.dispatch_calls);
+        target.vertices = target.vertices.saturating_add(counts.vertices);
+        target.indices = target.indices.saturating_add(counts.indices);
+        target.workgroups = target.workgroups.saturating_add(counts.workgroups);
     }
 }
 
@@ -844,12 +1051,25 @@ extern "system" fn cmd_dispatch(
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = states.entry(command_buffer.as_raw()).or_default();
+    let Some(state) = bounded_entry(
+        &mut states,
+        command_buffer.as_raw(),
+        MAX_TRACKED_COMMAND_BUFFERS,
+    ) else {
+        return;
+    };
     if state.compute_pipeline == 0 {
         return;
     }
-    let usage = state.by_pipeline.entry(state.compute_pipeline).or_default();
-    usage.dispatch_calls += 1;
+    let pipeline = state.compute_pipeline;
+    let Some(usage) = bounded_entry(
+        &mut state.by_pipeline,
+        pipeline,
+        MAX_TRACKED_PIPELINES_PER_COMMAND_BUFFER,
+    ) else {
+        return;
+    };
+    usage.dispatch_calls = usage.dispatch_calls.saturating_add(1);
     usage.workgroups = usage.workgroups.saturating_add(
         u64::from(group_count_x)
             .saturating_mul(u64::from(group_count_y))
@@ -971,7 +1191,9 @@ fn record_submitted_buffers(command_buffers: &[vk::CommandBuffer]) {
             continue;
         };
         for (&pipeline, counts) in &state.by_pipeline {
-            let total = aggregate.entry(pipeline).or_default();
+            let Some(total) = bounded_entry(&mut aggregate, pipeline, MAX_TRACKED_PIPELINES) else {
+                continue;
+            };
             total.draw_calls = total.draw_calls.saturating_add(counts.draw_calls);
             total.indexed_draw_calls = total
                 .indexed_draw_calls

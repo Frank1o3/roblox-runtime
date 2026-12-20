@@ -556,12 +556,15 @@ mod tests {
             producer_done.store(true, Ordering::Release);
         });
 
-        let mut last = 0.0f32;
+        let mut last = -1.0f32;
         let mut dst = [0.0f32; 32];
         while !done.load(Ordering::Acquire) || ring.available() > 0 {
             let count = ring.read(&mut dst);
             for value in &dst[..count] {
-                assert!(*value > last, "sample order regressed: {value} after {last}");
+                assert!(
+                    *value > last,
+                    "sample order regressed: {value} after {last}"
+                );
                 last = *value;
             }
             if count == 0 {

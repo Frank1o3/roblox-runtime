@@ -155,17 +155,17 @@ pub fn configure_shader_packs(
                 eprintln!("[graphics] loaded Vulkan shader pack {}", pack.name);
                 pack.replacements
                     .into_iter()
-                    .map(|(digest, (_, bytes))| (digest, bytes))
-                    .collect()
+                    .map(|(digest, (stage, bytes))| (digest, stage, bytes))
+                    .collect::<Vec<_>>()
             }
             Err(error) => {
                 errors.push(error);
-                HashMap::new()
+                Vec::new()
             }
         },
-        None => HashMap::new(),
+        None => Vec::new(),
     };
-    roblox_graphics_vulkan::set_shader_replacements(vk_replacements.into_iter().collect());
+    roblox_graphics_vulkan::set_shader_replacements(vk_replacements);
     errors
 }
 

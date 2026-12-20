@@ -14,7 +14,7 @@
         cpal={version="0.18.2", default-features=false}
         jni-sys="0.4.1"
         jnivm={path="crates/jnivm"}
-        libc="0.2.191"
+        libc="0.2.192"
         roblox-abi={path="crates/abi"}
         roblox-android={path="crates/android"}
         roblox-audio={path="crates/audio"}
@@ -24,9 +24,9 @@
         roblox-logging={path="crates/logging"}
         roblox-native-sys={path="crates/native-sys"}
         rustix={version="1", default-features=false, features=["mm", "param", "std"]}
-        serde_json="1.0.154"
-        ureq="3.5.2"
-        zip={version="9.9.0", default-features=false, features=["deflate"]}
+        serde_json="1.0.157"
+        ureq="3.6.0"
+        zip={version="9.10.0", default-features=false, features=["deflate"]}
 
 [package]
     description="Embeddable Roblox Android runtime for Linux"
@@ -44,7 +44,7 @@
     roblox-jni-bridge.workspace=true
     roblox-linker.workspace=true
     roblox-logging.workspace=true
-    serde={version="1.0.229", features=["derive"]}
+    serde={version="1.0.230", features=["derive"]}
     serde_json.workspace=true
     ureq.workspace=true
     zip.workspace=true
