@@ -85,7 +85,7 @@ static RUST_PERM_HANDLERS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 fn async_handler_run(
-    _vm: &jnivm::Vm,
+    vm: &jnivm::Vm,
     receiver: Option<jnivm::ObjectId>,
     args: &[jnivm::JniValue],
 ) -> jnivm::JniValue {
@@ -93,16 +93,25 @@ fn async_handler_run(
         eprintln!("[runtime-permissions] RequestHandlerAsyncRaw callback has no receiver");
         return jnivm::JniValue::Void;
     };
-    let receiver_id = receiver.raw();
+    let Some(receiver_identity) = vm.object_identity(receiver) else {
+        eprintln!(
+            "[runtime-permissions] callback receiver is not a live Rust VM object: {:#x}",
+            receiver.raw()
+        );
+        return jnivm::JniValue::Void;
+    };
     let entry = {
         let guard = RUST_PERM_HANDLERS
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.get(&receiver_id).copied()
+        guard.get(&receiver_identity).copied()
     };
     let Some(entry) = entry else {
-        eprintln!("[runtime-permissions] unknown callback receiver: {receiver_id:#x}");
+        eprintln!(
+            "[runtime-permissions] unregistered callback receiver: {:#x}",
+            receiver.raw()
+        );
         return jnivm::JniValue::Void;
     };
 
@@ -314,6 +323,14 @@ fn arm_rust(set: *mut c_void, publish: Option<*mut c_void>, respond: *mut c_void
             }
         };
         let callback_id = callback as usize as u64;
+        let Some(callback_identity) = jnivm::process_vm()
+            .and_then(|vm| vm.object_identity(jnivm::ObjectId::from_raw(callback_id)))
+        else {
+            eprintln!(
+                "[runtime-permissions] could not resolve callback identity for {method} ({callback_id:#x})"
+            );
+            continue;
+        };
         let entry = RustHandlerEntry {
             method,
             dual,
@@ -326,7 +343,7 @@ fn arm_rust(set: *mut c_void, publish: Option<*mut c_void>, respond: *mut c_void
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            guard.insert(callback_id, entry);
+            guard.insert(callback_identity, entry);
         }
 
         let Ok(protocol_ref) = jnivm::new_string_ref(PROTOCOL) else {

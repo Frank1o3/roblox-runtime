@@ -218,11 +218,14 @@ fn subscribe_raw_rust(
     let message_id_ref = jnivm::new_string_ref(message_id)?;
     let callback = jnivm::new_opaque_object(RAW_CALLBACK)?;
     let callback_id = callback as usize as u64;
+    let callback_identity = jnivm::process_vm()
+        .and_then(|vm| vm.object_identity(jnivm::ObjectId::from_raw(callback_id)))
+        .ok_or("could not resolve MessageBus callback identity")?;
     RUST_SINKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(callback_id, sink);
+        .insert(callback_identity, sink);
 
     type Subscribe = unsafe extern "system" fn(
         *mut c_void,
@@ -260,16 +263,12 @@ fn raw_callback_run(
         eprintln!("[runtime-webview] MessageBus callback payload is not a Rust VM String");
         return jnivm::JniValue::Void;
     };
+    let receiver_identity = vm.object_identity(receiver);
     let sink = RUST_SINKS.get().and_then(|sinks| {
         let sinks = sinks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sinks.get(&receiver.raw()).copied().or_else(|| {
-            sinks.iter().find_map(|(candidate, sink)| {
-                vm.same_object(receiver, jnivm::ObjectId::from_raw(*candidate))
-                    .then_some(*sink)
-            })
-        })
+        receiver_identity.and_then(|identity| sinks.get(&identity).copied())
     });
     let Some(sink) = sink else {
         eprintln!("[runtime-webview] MessageBus callback has no registered sink");

@@ -1080,6 +1080,19 @@ impl Vm {
         }
     }
 
+    /// Return the identity shared by all live references to the same object.
+    ///
+    /// This token is scoped to this VM and remains stable when a local
+    /// reference is promoted to a global reference.
+    pub fn object_identity(&self, object: ObjectId) -> Option<u64> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .objects
+            .get(&object)
+            .map(|record| record.identity)
+    }
+
     pub fn delete_local_ref(&self, env: &ThreadEnv, object: ObjectId) -> Result<(), JniError> {
         self.check_env(env)?;
         let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
@@ -2094,5 +2107,25 @@ mod tests {
         assert_eq!(stats.live_objects, 0);
         assert!(collected.is_empty()); // already deleted via delete_global_ref
         assert!(!vm.field_value_is_set(field, Some(global_obj)));
+    }
+
+    #[test]
+    fn test_object_identity_survives_local_to_global_promotion() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+        let class = vm.find_or_define_class("com/test/Callback").unwrap();
+        let local = vm
+            .new_local_object(&env, class, ObjectValue::Opaque)
+            .unwrap();
+        let identity = vm.object_identity(local).unwrap();
+        let global = vm.new_global_ref(&env, local).unwrap();
+
+        assert_ne!(local, global);
+        assert_eq!(vm.object_identity(global), Some(identity));
+        assert!(vm.same_object(local, global));
+
+        vm.delete_local_ref(&env, local).unwrap();
+        assert_eq!(vm.object_identity(local), None);
+        assert_eq!(vm.object_identity(global), Some(identity));
     }
 }
