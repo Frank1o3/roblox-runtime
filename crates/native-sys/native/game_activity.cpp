@@ -29,6 +29,16 @@
 #include <string>
 #include <vector>
 
+extern "C" void* roblox_jnivm_find_native(const char* class_name, const char* name);
+
+namespace {
+constexpr char kGameActivityClass[] = "com/google/androidgamesdk/GameActivity";
+
+void* registered_game_activity_native(const char* name) {
+    return roblox_jnivm_find_native(kGameActivityClass, name);
+}
+} // namespace
+
 /// One contact as it crosses the C ABI, mirrored on the Rust side as
 /// `roblox_linker_sys::game_activity::TouchContact`. The two definitions are
 /// the same three words in the same order and have to stay that way.
@@ -820,12 +830,7 @@ int deliver_motion(long handle, Build&& build, int* consumed, char* err, size_t 
             snprintf(err, err_len, "GameActivity class is not registered");
             return -1;
         }
-        void* fn;
-        {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find("onTouchEventNative");
-            fn = it == cls->natives.end() ? nullptr : it->second;
-        }
+        void* fn = registered_game_activity_native("onTouchEventNative");
         if (!fn) {
             return -2;
         }
@@ -962,7 +967,6 @@ long roblox_game_activity_init_with_rust_refs(void* fn, JNIEnv* env, jobject act
 }
 
 } // extern "C"
-
 extern "C" {
 
 /// Whether to skip half of the AGDK sequence below, and why either would be.
@@ -1090,19 +1094,14 @@ int roblox_game_activity_start(long handle, int width, int height, int format,
             return -1;
         }
 
-        // The natives are called directly rather than through GetMethodID and
-        // CallVoidMethod, because libjnivm's method lookup deliberately excludes
-        // them: `AllowNative == (bool)namesp->native` is false for an ordinary
-        // GetMethodID, and CallVoidMethod dispatches on `nativehandle`, which
-        // RegisterNatives never sets. Going through JNI silently finds nothing
-        // and does nothing — which is exactly what it did.
+        // The host drives these registered native entrypoints directly: this
+        // process has no Java Activity to invoke them, and JNI Call*Method
+        // dispatches Rust method handlers rather than native function pointers.
         //
-        // RegisterNatives does keep the raw function pointers, so this looks them
-        // up there and calls them with the signatures AGDK registered.
+        // The Rust JNI VM owns RegisterNatives state, so this retrieves the
+        // registered pointer there rather than maintaining a second C++ table.
         auto native = [&](const char* name) -> void* {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find(name);
-            return it == cls->natives.end() ? nullptr : it->second;
+            return registered_game_activity_native(name);
         };
 
         // The shared thiz and the surface starting a new lifetime — see
@@ -1186,7 +1185,6 @@ int roblox_game_activity_start(long handle, int width, int height, int format,
 }
 
 } // extern "C"
-
 extern "C" {
 
 /// A `GameActivity` native shaped `(J)V` — every lifecycle stage that carries
@@ -1198,8 +1196,8 @@ extern "C" {
 /// `Java_com_google_androidgamesdk_GameActivity_initializeNativeCode` among
 /// its defined symbols. It is one of the 24 natives AGDK registers
 /// dynamically through `RegisterNatives` during `initializeNativeCode`,
-/// exactly like `onPauseNative` and the rest, so it is looked up here the
-/// same way — by name, in `cls->natives` — rather than through `dlsym`.
+/// exactly like `onPauseNative` and the rest, so it is looked up in the Rust
+/// JNI VM's RegisterNatives registry rather than through `dlsym`.
 ///
 /// Returns 0 on success, -1 on error (`err` populated), or -2 if
 /// `native_name` was never registered.
@@ -1217,12 +1215,7 @@ int roblox_game_activity_lifecycle(long handle, const char* native_name, char* e
             snprintf(err, err_len, "GameActivity class is not registered");
             return -1;
         }
-        void* fn;
-        {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find(native_name);
-            fn = it == cls->natives.end() ? nullptr : it->second;
-        }
+        void* fn = registered_game_activity_native(native_name);
         if (!fn) {
             return -2;
         }
@@ -1257,12 +1250,7 @@ int roblox_game_activity_window_focus(long handle, int focused, char* err, size_
             snprintf(err, err_len, "GameActivity class is not registered");
             return -1;
         }
-        void* fn;
-        {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find("onWindowFocusChangedNative");
-            fn = it == cls->natives.end() ? nullptr : it->second;
-        }
+        void* fn = registered_game_activity_native("onWindowFocusChangedNative");
         if (!fn) {
             return -2;
         }
@@ -1303,12 +1291,7 @@ int roblox_game_activity_surface_redraw_needed(long handle, char* err, size_t er
             snprintf(err, err_len, "GameActivity class is not registered");
             return -1;
         }
-        void* fn;
-        {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find("onSurfaceRedrawNeededNative");
-            fn = it == cls->natives.end() ? nullptr : it->second;
-        }
+        void* fn = registered_game_activity_native("onSurfaceRedrawNeededNative");
         if (!fn) {
             return -2;
         }
@@ -1377,8 +1360,8 @@ int roblox_game_activity_text_input(long handle, const char* text, int sel_start
             snprintf(err, err_len, "GameActivity class is not registered");
             return -1;
         }
-        auto it = cls->natives.find("onTextInputEventNative");
-        if (it == cls->natives.end()) {
+        auto fn = registered_game_activity_native("onTextInputEventNative");
+        if (!fn) {
             snprintf(err, err_len, "onTextInputEventNative was never registered");
             return -1;
         }
@@ -1388,7 +1371,7 @@ int roblox_game_activity_text_input(long handle, const char* text, int sel_start
         state->selectionEnd = sel_end;
 
         using Call = void (*)(JNIEnv*, jobject, jlong, jobject);
-        reinterpret_cast<Call>(it->second)(jni, (jobject)roblox_runtime::to_jni(env, roblox_runtime::shared_activity(env)), (jlong)handle,
+        reinterpret_cast<Call>(fn)(jni, (jobject)roblox_runtime::to_jni(env, roblox_runtime::shared_activity(env)), (jlong)handle,
                                            (jobject)roblox_runtime::to_jni(env, state));
         return 0;
     } catch (const std::exception& e) {
@@ -1427,15 +1410,15 @@ int roblox_game_activity_set_input_connection(long handle, char* err, size_t err
             snprintf(err, err_len, "GameActivity class is not registered");
             return -1;
         }
-        auto it = cls->natives.find("setInputConnectionNative");
-        if (it == cls->natives.end()) {
+        auto fn = registered_game_activity_native("setInputConnectionNative");
+        if (!fn) {
             snprintf(err, err_len, "setInputConnectionNative was never registered");
             return -2;
         }
         auto ic = roblox_runtime::shared_input_connection(env);
 
         using Call = void (*)(JNIEnv*, jobject, jlong, jobject);
-        reinterpret_cast<Call>(it->second)(
+        reinterpret_cast<Call>(fn)(
             jni, (jobject)roblox_runtime::to_jni(env, roblox_runtime::shared_activity(env)), (jlong)handle,
             (jobject)roblox_runtime::to_jni(env, ic));
         return 0;
@@ -1523,10 +1506,12 @@ int roblox_game_activity_surface_resized(long long handle, int format, int width
     try {
         auto* jni = env->GetJNIEnv();
         auto cls = env->GetClass("com/google/androidgamesdk/GameActivity");
+        if (!cls) {
+            snprintf(err, err_len, "GameActivity class is not registered");
+            return -1;
+        }
         auto native = [&](const char* name) -> void* {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find(name);
-            return it == cls->natives.end() ? nullptr : it->second;
+            return registered_game_activity_native(name);
         };
         auto jactivity = roblox_runtime::to_jni(env, roblox_runtime::shared_activity(env));
         auto jsurface = roblox_runtime::to_jni(env, roblox_runtime::shared_surface(env, /*make_new=*/false));
@@ -2045,12 +2030,7 @@ int roblox_game_activity_key(long handle, int down, int key_code, int scan_code,
             return -1;
         }
         const char* name = down ? "onKeyDownNative" : "onKeyUpNative";
-        void* fn;
-        {
-            std::lock_guard<std::mutex> lock(cls->mtx);
-            auto it = cls->natives.find(name);
-            fn = it == cls->natives.end() ? nullptr : it->second;
-        }
+        void* fn = registered_game_activity_native(name);
         if (!fn) {
             return -2;
         }
@@ -2082,53 +2062,3 @@ int roblox_game_activity_key(long handle, int down, int key_code, int scan_code,
 }
 
 } // extern "C"
-
-// ---------------------------------------------------- registered-native probe
-//
-// **What natives has the engine actually registered on a class?**
-//
-// This exists because a claim in `docs/HANDOVER.md` stood for weeks on the
-// wrong evidence: voice chat's downlink "cannot be written" because
-// `nativeGetPlayoutData` does not appear among `libroblox.so`'s exports. It does
-// not, and that proves nothing -- `docs/analysis/jni-natives.tsv` is an `nm -D`
-// table, and these natives arrive through `RegisterNatives` at run time. The one
-// WebRTC symbol that *is* exported is a loader, which is what registers them.
-//
-// roblox-runtime has depended on that distinction for months without being able to
-// *see* it: `terminateNativeCode` is looked up in `cls->natives` a few hundred
-// lines above precisely because it is absent from `nm -D`. So the machinery to
-// answer this was already here and there was no way to ask.
-//
-// Now there is, and it costs one call: the answer to "is this path dead or is
-// roblox-runtime simply not on it" is a list rather than an argument.
-extern "C" int roblox_registered_natives(const char* class_name, char* out, size_t out_len) {
-    if (!class_name || !out || out_len == 0) return -1;
-    out[0] = '\0';
-    jnivm::ENV* env = roblox_runtime::process_env();
-    if (!env) {
-        snprintf(out, out_len, "no JNI environment yet");
-        return -1;
-    }
-    auto cls = env->GetClass(class_name);
-    if (!cls) {
-        snprintf(out, out_len, "class not registered");
-        return 0;
-    }
-    // The class's own lock, held only while copying names out -- the same
-    // discipline the AGDK lookups above use, and for the same reason: the
-    // engine may register more natives at any time.
-    std::lock_guard<std::mutex> lock(cls->mtx);
-    size_t used = 0;
-    int count = 0;
-    for (const auto& entry : cls->natives) {
-        // The pointer is printed as well as the name, because "registered" and
-        // "registered to something real" are different claims and this project
-        // has been caught by that distinction before.
-        int n = snprintf(out + used, out_len - used, "%s%s@%p",
-                         count ? " " : "", entry.first.c_str(), entry.second);
-        if (n < 0 || static_cast<size_t>(n) >= out_len - used) break;
-        used += static_cast<size_t>(n);
-        ++count;
-    }
-    return count;
-}

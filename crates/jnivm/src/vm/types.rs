@@ -79,26 +79,18 @@ impl fmt::Display for JniError {
 
 impl std::error::Error for JniError {}
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MethodKey {
-    name: String,
+#[derive(Clone, Debug)]
+struct NativeBinding {
     descriptor: String,
-    is_static: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct FieldKey {
-    name: String,
-    descriptor: String,
-    is_static: bool,
+    function: usize,
 }
 
 #[derive(Debug)]
 struct ClassRecord {
     name: String,
-    methods: HashMap<MethodKey, MethodId>,
-    fields: HashMap<FieldKey, FieldId>,
-    natives: HashMap<(String, String), usize>,
+    methods: HashMap<String, Vec<MethodId>>,
+    fields: HashMap<String, Vec<FieldId>>,
+    natives: HashMap<String, Vec<NativeBinding>>,
 }
 
 // `Eq` is implemented by hand because the `f32`/`f64` array variants do not
@@ -121,7 +113,10 @@ pub enum ObjectValue {
     ObjectArray(Vec<Option<ObjectId>>),
     /// A `java/nio/ByteBuffer` wrapper over native memory, matching
     /// libjnivm's `ByteBuffer { void* buffer; jlong capacity; }`.
-    DirectByteBuffer { address: usize, capacity: i64 },
+    DirectByteBuffer {
+        address: usize,
+        capacity: i64,
+    },
     /// A `java/lang/Throwable` instance. `Some` mirrors the Java
     /// `getMessage()` result; `None` is a throwable constructed without a
     /// detail message (JNI `ThrowNew` allows a null message). The Java class
@@ -206,7 +201,8 @@ struct State {
     next_id: u64,
     classes: HashMap<String, ClassId>,
     class_records: HashMap<ClassId, ClassRecord>,
-    method_descriptors: HashMap<MethodId, MethodDescriptor>,
+    method_descriptors: HashMap<MethodId, std::sync::Arc<MethodDescriptor>>,
+    method_signatures: HashMap<MethodId, std::sync::Arc<std::ffi::CString>>,
     method_handlers: HashMap<MethodId, MethodHandler>,
     field_types: HashMap<FieldId, Type>,
     field_values: HashMap<(FieldId, Option<ObjectId>), JniValue>,

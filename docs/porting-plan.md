@@ -232,9 +232,9 @@ and verify start/stop/release transitions before removing those C++ hooks.
 
 | C++ file | exports | target |
 | --- | --- | --- |
-| `jni_shim.cpp` | Rust now owns JavaVM creation, `JNIEnv` access, and `JNI_OnLoad`; removed the obsolete traced-VM wrappers and dormant method/field fallback exports | **Remaining:** compatibility VM class hooks, `RegisterNatives` mirroring for C++ GameActivity drivers, class-dump diagnostics, and target-ABI `va_list` decoding still use this shim/libjnivm |
+| `jni_shim.cpp` | Rust owns JavaVM creation, `JNIEnv` access, `JNI_OnLoad`, and the native-registration registry; GameActivity native lookup now queries Rust directly | **Remaining:** compatibility VM class/object hooks, C++ reference/frame fallback operations, class-dump diagnostics, and target-ABI `va_list` decoding still use this shim/libjnivm |
 | `android_classes.cpp` (2,037) | `roblox_register_android_classes` + 20 textbox/identity/app-ready exports; 10+ classes (StringBridge, DeviceStaticParams, NativeTextBoxInfo, NativeGL/Locale/UserJavaInterface, LoggingProtocol, SessionReporter, VideoCodecCapability, MediaCodecInfoUtils, BuildVersion…) | port reached Java hooks to `crates/jni-bridge`; state sinks remain in their subsystem APIs where applicable |
-| `game_activity.cpp` (2,134) | 36 externs driving AGDK lifecycle/input/IME/gamepad; registers GameActivity/MotionEvent/KeyEvent/State/InputConnection/AssetManager/Configuration/ClassLoader; reads back RegisterNatives entries via `Class::natives` | keep Rust caller drivers in `crates/jni-bridge/game_activity`; move required class behavior and native lookup to the Rust VM/bridge based on observed calls |
+| `game_activity.cpp` (2,134) | 36 externs driving AGDK lifecycle/input/IME/gamepad; registers GameActivity/MotionEvent/KeyEvent/State/InputConnection/AssetManager/Configuration/ClassLoader; queries Rust-owned RegisterNatives entries for direct host callbacks | keep Rust caller drivers in `crates/jni-bridge/game_activity`; migrate remaining required class/object behavior based on observed calls |
 | `init_params.cpp` (3,100) | 31 externs; ~19 classes (DisplayMetrics, Configuration, Point, DeviceUtils, Insets, Surface, Map/ArrayList/List, Locale, LocaleList, NativeFlagsInitResult, JSONObject, ClientLocalFlags, NativeHelper, LocalStorageManager, Resources, Activity, DeviceParams, PlatformParams, InitParams, StartAppParams) | port only reached hooks to `crates/jni-bridge`; verify descriptors against dex and runtime traces |
 | `accessibility.cpp` (802) | 7 externs + AT-SPI bridge structs; measured dead on Android | **Ported to Rust** in `crates/jni-bridge/src/accessibility.rs`; its node/event state and JNI hooks are Rust-owned, and the C++ translation unit is removed. The client AT-SPI transport remains separate. |
 | `cookies.cpp` (280) | 3 externs; JNICookieProtocol classes | port JNI registration to `crates/jni-bridge`; cookie handling remains in the owning session/service API and must never log cookie values |
@@ -253,7 +253,7 @@ and verify start/stop/release transitions before removing those C++ hooks.
 | --- | --- | --- |
 | historical `shim.cpp` | old `roblox_linker_*` C ABI over the launcher linker | unused and removed; no such file or CMake target exists in the current tree |
 | historical `third_party/mcpelauncher-linker` | bionic linker and constructor-deferral patch | removed; current engine loader is `crates/linker` |
-| `third_party/libjnivm` (632 KB, MIT, fake-jni ancestry) | the C++ JNI VM | replaced by `crates/jnivm` (§B) |
+| `third_party/libjnivm` (632 KB, MIT, fake-jni ancestry) | companion C++ class/object VM used by native compatibility hooks | Rust owns JavaVM state and JNI native registrations, but C++ class/object and reference fallbacks remain; do not remove until their callers and lifetimes are migrated |
 | `third_party/libbadcpu` | Scoped build and caller search found no use; host-architecture ELF mapping is Rust. | unused and removed |
 | `third_party/mocktail-webview` | Scoped build and caller search found no use; client webview is `src/webview.rs`. | unused and removed |
 
@@ -268,7 +268,7 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
 | capability the C++ shims use | crates/jnivm status |
 | --- | --- |
 | class registration, hook registration with **explicit descriptors** | ✓ `register_class`, `register_method(class, name, descriptor, is_static)`, `register_method_handler`. Rust cannot derive descriptors from C++ types — every ported hook carries a descriptor string, verified against the dex by a new tool (§B.1). This converts the "silently dead hook" failure class into a build-time-checked one |
-| `Class::natives` lookup of RegisterNatives-registered engine natives (game_activity.cpp reads back `initializeNativeCode` etc. this way; plain GetMethodID does *not* dispatch to RegisterNatives in libjnivm) | ✓ `register_native` / `find_native`; **verify**: that `Call*Method` on a RegisterNatives-bound name resolves through `find_native` with the same semantics (GetMethodID-not-dispatching is *parity*, not a bug to fix) |
+| Lookup of RegisterNatives-registered engine natives for host-driven GameActivity callbacks | ✓ Rust `register_native` is authoritative; GameActivity queries the Rust registry by class/name through a narrow C ABI. Duplicate registration mirroring into `Class::natives` has been removed. Native pointers are still invoked directly because no Java Activity exists and `Call*Method` dispatches Rust method handlers, not registered native pointers. |
 | `<init>` static-factory rewrite | ✓ jnivm rewrites instance `<init>` lookups to a static factory signature (matches libjnivm's behavior; descriptor check must model it) |
 | `shared_from_this` (hooks hand their own object to engine natives / detached threads) | ✓ equivalent: hooks receive `ObjectId` receiver and can hand objects back via `class_ref`/object values; no borrow-splitting hazard like the C++ one |
 | direct ByteBuffers (`NewDirectByteBuffer`/`GetDirectBufferAddress`/capacity; AudioRecord.read feeds engine-recorded audio this way) | ✓ `ObjectValue::DirectByteBuffer` + ABI entries |
@@ -295,11 +295,11 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
   behavior.
 - `roblox-jni-bridge::jni` now forwards JavaVM creation, `JNIEnv` access, and
   `JNI_OnLoad` directly to `jnivm`. Removed the obsolete C++ traced-VM wrappers.
-- The C++ compatibility VM is **still required** by the native GameActivity and
-  Android hook drivers. In particular, Rust `RegisterNatives` registrations are
-  mirrored into that VM so its lifecycle/input callbacks can find engine native
-  function pointers. This is a remaining migration task; `libjnivm`, CMake, and
-  `roblox-native-sys` have not been removed.
+- The C++ compatibility VM is **still required** by native Android/GameActivity
+  hooks for class/object conversion, reference ownership, and local-frame
+  operations. GameActivity callbacks now query native pointers from Rust's
+  `RegisterNatives` registry; this removes the duplicate native registry, not
+  the C++ VM dependency. `libjnivm`, CMake, and `roblox-native-sys` remain.
 - Manual release-build observation: the user reported a signed-in session and
   loaded experience; stopping the client ended in SIGSEGV. See `README.md` for
   the shutdown observation and its limits.

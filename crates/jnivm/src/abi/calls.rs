@@ -9,10 +9,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-unsafe extern "system" fn alloc_object(
-    env: *mut jni::JNIEnv,
-    class: jni::jclass,
-) -> jni::jobject {
+unsafe extern "system" fn alloc_object(env: *mut jni::JNIEnv, class: jni::jclass) -> jni::jobject {
     let Some(vm) = vm() else {
         return ptr::null_mut();
     };
@@ -50,9 +47,7 @@ unsafe extern "system" fn new_object_a(
     }
     let class_id = ClassId(class as usize as u64);
     let method_id = MethodId(method as usize as u64);
-    if vm.class_name(class_id).is_none()
-        || vm.method_descriptor(method_id).is_none()
-    {
+    if vm.class_name(class_id).is_none() || vm.method_descriptor_arc(method_id).is_none() {
         eprintln!("[jnivm] NewObjectA received an unknown class or constructor");
         return ptr::null_mut();
     }
@@ -232,9 +227,13 @@ unsafe extern "system" fn call_object_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jobject {
-    invoke_a(method, (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)), args)
-        .and_then(object_result)
-        .unwrap_or(ptr::null_mut())
+    invoke_a(
+        method,
+        (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
+        args,
+    )
+    .and_then(object_result)
+    .unwrap_or(ptr::null_mut())
 }
 unsafe extern "system" fn call_boolean_a(
     _env: *mut jni::JNIEnv,
@@ -242,9 +241,16 @@ unsafe extern "system" fn call_boolean_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jboolean {
-    invoke_a(method, (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)), args)
-        .and_then(|value| match value { JniValue::Boolean(value) => Some(value), _ => None })
-        .unwrap_or(jni::JNI_FALSE)
+    invoke_a(
+        method,
+        (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
+        args,
+    )
+    .and_then(|value| match value {
+        JniValue::Boolean(value) => Some(value),
+        _ => None,
+    })
+    .unwrap_or(jni::JNI_FALSE)
 }
 unsafe extern "system" fn call_int_a(
     _env: *mut jni::JNIEnv,
@@ -252,8 +258,16 @@ unsafe extern "system" fn call_int_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jint {
-    invoke_a(method, (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)), args)
-        .and_then(|value| match value { JniValue::Int(value) => Some(value), _ => None }).unwrap_or(0)
+    invoke_a(
+        method,
+        (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
+        args,
+    )
+    .and_then(|value| match value {
+        JniValue::Int(value) => Some(value),
+        _ => None,
+    })
+    .unwrap_or(0)
 }
 unsafe extern "system" fn call_long_a(
     _env: *mut jni::JNIEnv,
@@ -261,8 +275,16 @@ unsafe extern "system" fn call_long_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jlong {
-    invoke_a(method, (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)), args)
-        .and_then(|value| match value { JniValue::Long(value) => Some(value), _ => None }).unwrap_or(0)
+    invoke_a(
+        method,
+        (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
+        args,
+    )
+    .and_then(|value| match value {
+        JniValue::Long(value) => Some(value),
+        _ => None,
+    })
+    .unwrap_or(0)
 }
 unsafe extern "system" fn call_void_a(
     _env: *mut jni::JNIEnv,
@@ -270,7 +292,11 @@ unsafe extern "system" fn call_void_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) {
-    let _ = invoke_a(method, (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)), args);
+    let _ = invoke_a(
+        method,
+        (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
+        args,
+    );
 }
 unsafe extern "system" fn call_static_object_a(
     _env: *mut jni::JNIEnv,
@@ -278,7 +304,9 @@ unsafe extern "system" fn call_static_object_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jobject {
-    invoke_a(method, None, args).and_then(object_result).unwrap_or(ptr::null_mut())
+    invoke_a(method, None, args)
+        .and_then(object_result)
+        .unwrap_or(ptr::null_mut())
 }
 unsafe extern "system" fn call_static_boolean_a(
     _env: *mut jni::JNIEnv,
@@ -287,7 +315,10 @@ unsafe extern "system" fn call_static_boolean_a(
     args: *const jni::jvalue,
 ) -> jni::jboolean {
     invoke_a(method, None, args)
-        .and_then(|value| match value { JniValue::Boolean(value) => Some(value), _ => None })
+        .and_then(|value| match value {
+            JniValue::Boolean(value) => Some(value),
+            _ => None,
+        })
         .unwrap_or(jni::JNI_FALSE)
 }
 unsafe extern "system" fn call_static_int_a(
@@ -296,7 +327,12 @@ unsafe extern "system" fn call_static_int_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jint {
-    invoke_a(method, None, args).and_then(|value| match value { JniValue::Int(value) => Some(value), _ => None }).unwrap_or(0)
+    invoke_a(method, None, args)
+        .and_then(|value| match value {
+            JniValue::Int(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 unsafe extern "system" fn call_static_long_a(
     _env: *mut jni::JNIEnv,
@@ -304,7 +340,12 @@ unsafe extern "system" fn call_static_long_a(
     method: jni::jmethodID,
     args: *const jni::jvalue,
 ) -> jni::jlong {
-    invoke_a(method, None, args).and_then(|value| match value { JniValue::Long(value) => Some(value), _ => None }).unwrap_or(0)
+    invoke_a(method, None, args)
+        .and_then(|value| match value {
+            JniValue::Long(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 unsafe extern "system" fn call_static_void_a(
     _env: *mut jni::JNIEnv,
@@ -438,32 +479,44 @@ fn invoke_a(
 ) -> Option<JniValue> {
     let vm = vm()?;
     let method = MethodId(method as usize as u64);
-    let descriptor = vm.method_descriptor(method)?;
+    let descriptor = vm.method_descriptor_arc(method)?;
     let arguments = if descriptor.parameters.is_empty() {
         Vec::new()
     } else if raw_arguments.is_null() {
         eprintln!("[jnivm] unimplemented JNI call: non-empty Call*MethodA argument vector is null");
-        descriptor.parameters.iter().map(JniValue::default_for).collect()
+        descriptor
+            .parameters
+            .iter()
+            .map(JniValue::default_for)
+            .collect()
     } else {
-        descriptor.parameters.iter().enumerate().map(|(index, ty)| {
-            // SAFETY: JNI Call*MethodA supplies one jvalue per descriptor argument.
-            let value = unsafe { raw_arguments.add(index).read() };
-            // SAFETY: the method descriptor selects the active jvalue union member.
-            unsafe { match ty {
-                crate::Type::Boolean => JniValue::Boolean(value.z),
-                crate::Type::Byte => JniValue::Byte(value.b),
-                crate::Type::Char => JniValue::Char(value.c),
-                crate::Type::Short => JniValue::Short(value.s),
-                crate::Type::Int => JniValue::Int(value.i),
-                crate::Type::Long => JniValue::Long(value.j),
-                crate::Type::Float => JniValue::Float(value.f),
-                crate::Type::Double => JniValue::Double(value.d),
-                crate::Type::Object(_) | crate::Type::Array(_) => {
-                    JniValue::Object((!value.l.is_null()).then_some(crate::ObjectId(value.l as usize as u64)))
+        descriptor
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| {
+                // SAFETY: JNI Call*MethodA supplies one jvalue per descriptor argument.
+                let value = unsafe { raw_arguments.add(index).read() };
+                // SAFETY: the method descriptor selects the active jvalue union member.
+                unsafe {
+                    match ty {
+                        crate::Type::Boolean => JniValue::Boolean(value.z),
+                        crate::Type::Byte => JniValue::Byte(value.b),
+                        crate::Type::Char => JniValue::Char(value.c),
+                        crate::Type::Short => JniValue::Short(value.s),
+                        crate::Type::Int => JniValue::Int(value.i),
+                        crate::Type::Long => JniValue::Long(value.j),
+                        crate::Type::Float => JniValue::Float(value.f),
+                        crate::Type::Double => JniValue::Double(value.d),
+                        crate::Type::Object(_) | crate::Type::Array(_) => JniValue::Object(
+                            (!value.l.is_null())
+                                .then_some(crate::ObjectId(value.l as usize as u64)),
+                        ),
+                        crate::Type::Void => JniValue::Void,
+                    }
                 }
-                crate::Type::Void => JniValue::Void,
-            }}
-        }).collect()
+            })
+            .collect()
     };
     match dispatch_method(vm, method, receiver, &arguments) {
         Ok(value) => Some(value),
@@ -481,23 +534,33 @@ fn invoke(
 ) -> Option<JniValue> {
     let Some(vm) = vm() else { return None };
     let method = MethodId(method as usize as u64);
-    let descriptor = vm.method_descriptor(method)?;
-    let (class_name, name, signature, _, _) = vm.method_info(method)?;
-    let signature_c = std::ffi::CString::new(signature.as_bytes()).ok()?;
-    let mut raw_arguments = vec![unsafe { std::mem::zeroed::<jni::jvalue>() }; descriptor.parameters.len()];
+    let descriptor = vm.method_descriptor_arc(method)?;
+    let signature = vm.method_signature_c(method)?;
+    let mut raw_arguments =
+        vec![unsafe { std::mem::zeroed::<jni::jvalue>() }; descriptor.parameters.len()];
     let capacity = i32::try_from(raw_arguments.len()).ok()?;
     // The platform owns `va_list`'s representation. The native shim copies
     // and decodes it with the target C ABI so handlers such as ClassLoader's
     // `loadClass(String)` receive the class name instead of a default null.
     let status = unsafe {
         roblox_jni_decode_va_list(
-            signature_c.as_ptr(),
+            signature.as_ptr(),
             raw_args,
             raw_arguments.as_mut_ptr(),
             capacity,
         )
     };
     if status != 0 {
+        let (class_name, name, signature) = vm
+            .method_info(method)
+            .map(|(class, name, signature, _, _)| (class, name, signature))
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    format!("method id {}", method.0),
+                    String::new(),
+                )
+            });
         eprintln!(
             "[jnivm] could not decode Call*MethodV arguments for {class_name}.{name}{signature} (status {status}); call skipped"
         );
@@ -530,9 +593,7 @@ unsafe fn from_raw_jvalue(ty: &crate::Type, value: jni::jvalue) -> JniValue {
         crate::Type::Double => JniValue::Double(unsafe { value.d }),
         crate::Type::Object(_) | crate::Type::Array(_) => {
             let object = unsafe { value.l };
-            JniValue::Object(
-                (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
-            )
+            JniValue::Object((!object.is_null()).then_some(crate::ObjectId(object as usize as u64)))
         }
         crate::Type::Void => JniValue::Void,
     }

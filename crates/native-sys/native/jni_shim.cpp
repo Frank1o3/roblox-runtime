@@ -157,24 +157,6 @@ int roblox_jni_decode_va_list(const char* signature, va_list args,
     return complete && count == capacity ? 0 : -1;
 }
 
-/// Mirror an engine `RegisterNatives` entry for the remaining native
-/// GameActivity drivers that query the compatibility VM's native table.
-int roblox_jni_register_native(const char* class_name, const char* name,
-                               const char* signature, void* function) {
-    try {
-        if (!g_vm || !class_name || !name || !signature || !function) return -1;
-        auto* env = roblox_runtime::process_env();
-        if (!env) return -1;
-        auto cls = env->GetClass(class_name);
-        if (!cls) return -1;
-        std::lock_guard<std::mutex> lock(cls->mtx);
-        cls->natives[name] = function;
-        return 0;
-    } catch (...) {
-        return -1;
-    }
-}
-
 /// Classify a jobject owned by the compatibility VM without dereferencing
 /// an unknown pointer. Kind values: 1 current-thread local, 2 global, 3 class.
 int roblox_jni_compat_reference_kind(jobject object) {

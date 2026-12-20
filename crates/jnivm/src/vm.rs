@@ -6,7 +6,7 @@
 use crate::{MethodDescriptor, Type, parse_field_descriptor, parse_method_descriptor};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, ThreadId};
 
 include!("vm/types.rs");
@@ -424,24 +424,27 @@ impl Vm {
         let parsed = parse_method_descriptor(descriptor)
             .map_err(|error| JniError::InvalidDescriptor(error.to_string()))?;
         let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-        if !state.class_records.contains_key(&class) {
-            return Err(JniError::UnknownClass(format!("class id {}", class.0)));
-        }
-        let key = MethodKey {
-            name: name.to_owned(),
-            descriptor: descriptor.to_owned(),
-            is_static,
-        };
-        if let Some(id) = state
+        let record = state
             .class_records
             .get(&class)
-            .and_then(|c| c.methods.get(&key))
-        {
-            return Ok(*id);
+            .ok_or_else(|| JniError::UnknownClass(format!("class id {}", class.0)))?;
+        if let Some(method) = record.methods.get(name).and_then(|methods| {
+            methods.iter().find(|method| {
+                state.method_metadata.get(method).is_some_and(|meta| {
+                    meta.descriptor == descriptor && meta.is_static == is_static
+                })
+            })
+        }) {
+            return Ok(*method);
         }
-        let class_name = state.class_records.get(&class).unwrap().name.clone();
+        let signature = Arc::new(
+            std::ffi::CString::new(descriptor)
+                .map_err(|error| JniError::InvalidDescriptor(error.to_string()))?,
+        );
+        let class_name = record.name.clone();
         let id = MethodId(state.id());
-        state.method_descriptors.insert(id, parsed);
+        state.method_descriptors.insert(id, Arc::new(parsed));
+        state.method_signatures.insert(id, signature);
         state.method_metadata.insert(
             id,
             MethodMeta {
@@ -457,7 +460,9 @@ impl Vm {
             .get_mut(&class)
             .unwrap()
             .methods
-            .insert(key, id);
+            .entry(name.to_owned())
+            .or_default()
+            .push(id);
         Ok(id)
     }
 
@@ -473,10 +478,12 @@ impl Vm {
             .class_records
             .get(&class)
             .ok_or_else(|| JniError::UnknownClass(format!("class id {}", class.0)))?;
-        let found = record.methods.get(&MethodKey {
-            name: name.to_owned(),
-            descriptor: descriptor.to_owned(),
-            is_static,
+        let found = record.methods.get(name).and_then(|methods| {
+            methods.iter().find(|method| {
+                state.method_metadata.get(method).is_some_and(|meta| {
+                    meta.descriptor == descriptor && meta.is_static == is_static
+                })
+            })
         });
         if let Some(id) = found {
             return Ok(*id);
@@ -491,13 +498,16 @@ impl Vm {
         let normalized = normalize_descriptor(descriptor);
         let compatible = record
             .methods
-            .iter()
-            .find(|(key, _)| {
-                key.name == name
-                    && key.is_static == is_static
-                    && normalize_descriptor(&key.descriptor) == normalized
+            .get(name)
+            .and_then(|methods| {
+                methods.iter().find(|method| {
+                    state.method_metadata.get(method).is_some_and(|meta| {
+                        meta.is_static == is_static
+                            && normalize_descriptor(&meta.descriptor) == normalized
+                    })
+                })
             })
-            .map(|(_, id)| *id);
+            .copied();
         match compatible {
             Some(id) => {
                 let registered = state
@@ -577,7 +587,7 @@ impl Vm {
         receiver: Option<ObjectId>,
         arguments: &[JniValue],
     ) -> Result<JniValue, JniError> {
-        let (descriptor, handler, method_name) = {
+        let (descriptor, handler) = {
             let state = self.state.read().unwrap_or_else(|p| p.into_inner());
             let descriptor = state
                 .method_descriptors
@@ -585,22 +595,10 @@ impl Vm {
                 .cloned()
                 .ok_or_else(|| JniError::UnknownMethod(format!("method id {}", method.0)))?;
             let handler = state.method_handlers.get(&method).copied();
-            let method_name = state
-                .method_metadata
-                .get(&method)
-                .map(|m| {
-                    format!(
-                        "{}.{}`{}{}",
-                        m.class_name,
-                        if m.is_static { "static " } else { "" },
-                        m.name,
-                        m.descriptor
-                    )
-                })
-                .unwrap_or_else(|| format!("method id {}", method.0));
-            (descriptor, handler, method_name)
+            (descriptor, handler)
         };
         if arguments.len() != descriptor.parameters.len() {
+            let method_name = self.method_display(method);
             return Err(JniError::InvalidDescriptor(format!(
                 "{method_name} expects {} arguments, got {}",
                 descriptor.parameters.len(),
@@ -610,6 +608,7 @@ impl Vm {
         if let Some(handler) = handler {
             Ok(handler(self, receiver, arguments))
         } else {
+            let method_name = self.method_display(method);
             eprintln!("[jnivm] unimplemented method call: {method_name}");
             Ok(JniValue::default_for(&descriptor.result))
         }
@@ -645,7 +644,37 @@ impl Vm {
             .unwrap_or_else(|p| p.into_inner())
             .method_descriptors
             .get(&method)
+            .map(|descriptor| descriptor.as_ref().clone())
+    }
+
+    pub(crate) fn method_descriptor_arc(&self, method: MethodId) -> Option<Arc<MethodDescriptor>> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .method_descriptors
+            .get(&method)
             .cloned()
+    }
+
+    pub(crate) fn method_signature_c(&self, method: MethodId) -> Option<Arc<std::ffi::CString>> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .method_signatures
+            .get(&method)
+            .cloned()
+    }
+
+    fn method_display(&self, method: MethodId) -> String {
+        self.method_info(method)
+            .map(|(class, name, descriptor, is_static, _)| {
+                format!(
+                    "{class}.{}{}{descriptor}",
+                    if is_static { "static " } else { "" },
+                    name
+                )
+            })
+            .unwrap_or_else(|| format!("method id {}", method.0))
     }
 
     /// Return the declaring class, name, descriptor, staticness, and whether a
@@ -680,9 +709,20 @@ impl Vm {
             .class_records
             .get_mut(&class)
             .ok_or_else(|| JniError::UnknownClass(format!("class id {}", class.0)))?;
-        record
-            .natives
-            .insert((name.to_owned(), descriptor.to_owned()), function);
+        let bindings = record.natives.entry(name.to_owned()).or_default();
+        if let Some(position) = bindings
+            .iter()
+            .position(|binding| binding.descriptor == descriptor)
+        {
+            let mut binding = bindings.remove(position);
+            binding.function = function;
+            bindings.push(binding);
+        } else {
+            bindings.push(NativeBinding {
+                descriptor: descriptor.to_owned(),
+                function,
+            });
+        }
         Ok(())
     }
 
@@ -693,8 +733,38 @@ impl Vm {
             .class_records
             .get(&class)?
             .natives
-            .get(&(name.to_owned(), descriptor.to_owned()))
-            .copied()
+            .get(name)?
+            .iter()
+            .find(|binding| binding.descriptor == descriptor)
+            .map(|binding| binding.function)
+    }
+
+    pub(crate) fn find_registered_native(&self, class_name: &str, name: &str) -> Option<usize> {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        let class = state.classes.get(class_name)?;
+        state
+            .class_records
+            .get(class)?
+            .natives
+            .get(name)?
+            .last()
+            .map(|binding| binding.function)
+    }
+
+    pub(crate) fn registered_natives(&self, class: ClassId) -> Option<Vec<(String, usize)>> {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        let record = state.class_records.get(&class)?;
+        let mut natives = record
+            .natives
+            .iter()
+            .filter_map(|(name, bindings)| {
+                bindings
+                    .last()
+                    .map(|binding| (name.clone(), binding.function))
+            })
+            .collect::<Vec<_>>();
+        natives.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Some(natives)
     }
 
     pub fn register_field(
@@ -708,22 +778,20 @@ impl Vm {
         let ty = parse_field_descriptor(descriptor)
             .map_err(|error| JniError::InvalidDescriptor(error.to_string()))?;
         let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-        if !state.class_records.contains_key(&class) {
-            return Err(JniError::UnknownClass(format!("class id {}", class.0)));
-        }
-        let key = FieldKey {
-            name: name.to_owned(),
-            descriptor: descriptor.to_owned(),
-            is_static,
-        };
-        if let Some(id) = state
+        let record = state
             .class_records
             .get(&class)
-            .and_then(|c| c.fields.get(&key))
-        {
-            return Ok(*id);
+            .ok_or_else(|| JniError::UnknownClass(format!("class id {}", class.0)))?;
+        if let Some(field) = record.fields.get(name).and_then(|fields| {
+            fields.iter().find(|field| {
+                state.field_metadata.get(field).is_some_and(|meta| {
+                    meta.descriptor == descriptor && meta.is_static == is_static
+                })
+            })
+        }) {
+            return Ok(*field);
         }
-        let class_name = state.class_records.get(&class).unwrap().name.clone();
+        let class_name = record.name.clone();
         let id = FieldId(state.id());
         state.field_types.insert(id, ty);
         state.field_metadata.insert(
@@ -741,7 +809,9 @@ impl Vm {
             .get_mut(&class)
             .unwrap()
             .fields
-            .insert(key, id);
+            .entry(name.to_owned())
+            .or_default()
+            .push(id);
         Ok(id)
     }
 
@@ -759,10 +829,13 @@ impl Vm {
             .ok_or_else(|| JniError::UnknownClass(format!("class id {}", class.0)))?;
         record
             .fields
-            .get(&FieldKey {
-                name: name.to_owned(),
-                descriptor: descriptor.to_owned(),
-                is_static,
+            .get(name)
+            .and_then(|fields| {
+                fields.iter().find(|field| {
+                    state.field_metadata.get(field).is_some_and(|meta| {
+                        meta.descriptor == descriptor && meta.is_static == is_static
+                    })
+                })
             })
             .copied()
             .ok_or_else(|| {
@@ -1842,6 +1915,94 @@ mod tests {
         assert_eq!(finfo.0, "com/test/Sample");
         assert_eq!(finfo.1, "count");
         assert_eq!(finfo.2, "I");
+    }
+
+    #[test]
+    fn test_member_lookup_and_native_registration_without_owned_keys() {
+        let vm = Vm::new();
+        let class = vm.find_or_define_class("com/test/Overloads").unwrap();
+        let instance = vm.register_method(class, "value", "()I", false).unwrap();
+        let static_method = vm.register_method(class, "value", "()I", true).unwrap();
+        let long_overload = vm.register_method(class, "value", "(J)I", false).unwrap();
+
+        assert_eq!(vm.find_method(class, "value", "()I", false), Ok(instance));
+        assert_eq!(
+            vm.find_method(class, "value", "()I", true),
+            Ok(static_method)
+        );
+        assert_eq!(
+            vm.find_method(class, "value", "(J)I", false),
+            Ok(long_overload)
+        );
+        assert_eq!(
+            vm.register_method(class, "value", "()I", false),
+            Ok(instance)
+        );
+
+        let instance_field = vm.register_field(class, "state", "I", false).unwrap();
+        let static_field = vm.register_field(class, "state", "I", true).unwrap();
+        assert_eq!(
+            vm.find_field(class, "state", "I", false),
+            Ok(instance_field)
+        );
+        assert_eq!(vm.find_field(class, "state", "I", true), Ok(static_field));
+
+        let first = 0x1234usize;
+        let second = 0x5678usize;
+        let replacement = 0x9abcusize;
+        vm.register_native(class, "nativeValue", "()I", first)
+            .unwrap();
+        vm.register_native(class, "nativeValue", "(J)I", second)
+            .unwrap();
+        assert_eq!(vm.find_native(class, "nativeValue", "()I"), Some(first));
+        assert_eq!(
+            vm.find_registered_native("com/test/Overloads", "nativeValue"),
+            Some(second)
+        );
+
+        vm.register_native(class, "nativeValue", "()I", replacement)
+            .unwrap();
+        assert_eq!(
+            vm.find_registered_native("com/test/Overloads", "nativeValue"),
+            Some(replacement)
+        );
+        assert_eq!(
+            vm.registered_natives(class),
+            Some(vec![("nativeValue".to_owned(), replacement)])
+        );
+    }
+
+    #[test]
+    fn test_method_invocation_preserves_handler_and_missing_method_diagnostics() {
+        fn handler(_: &Vm, _: Option<ObjectId>, arguments: &[JniValue]) -> JniValue {
+            match arguments {
+                [JniValue::Int(value)] => JniValue::Int(value + 1),
+                _ => JniValue::Int(-1),
+            }
+        }
+
+        let vm = Vm::new();
+        let class = vm.find_or_define_class("com/test/Invocation").unwrap();
+        let method = vm
+            .register_method(class, "increment", "(I)I", false)
+            .unwrap();
+        vm.install_method_handler(method, handler).unwrap();
+        assert_eq!(vm.method_signature_c(method).unwrap().to_bytes(), b"(I)I");
+
+        assert_eq!(
+            vm.invoke_method(method, None, &[JniValue::Int(41)]),
+            Ok(JniValue::Int(42))
+        );
+        assert!(matches!(
+            vm.invoke_method(method, None, &[]),
+            Err(JniError::InvalidDescriptor(message)) if message.contains("expects 1 arguments")
+        ));
+
+        let unimplemented = vm.register_method(class, "missing", "()I", true).unwrap();
+        assert_eq!(
+            vm.invoke_method(unimplemented, None, &[]),
+            Ok(JniValue::Int(0))
+        );
     }
 
     #[test]

@@ -26,12 +26,6 @@ static UTF8_BUFFERS: OnceLock<Mutex<HashMap<usize, CString>>> = OnceLock::new();
 static UTF16_BUFFERS: OnceLock<Mutex<HashMap<usize, Box<[u16]>>>> = OnceLock::new();
 
 unsafe extern "C" {
-    fn roblox_jni_register_native(
-        class_name: *const c_char,
-        name: *const c_char,
-        signature: *const c_char,
-        function: *mut c_void,
-    ) -> i32;
     fn roblox_jni_compat_reference_kind(object: jni::jobject) -> i32;
     fn roblox_jni_compat_push_local_frame(capacity: jni::jint) -> jni::jint;
     fn roblox_jni_compat_pop_local_frame(result: jni::jobject) -> jni::jobject;
@@ -39,10 +33,7 @@ unsafe extern "C" {
     fn roblox_jni_compat_new_local_ref(object: jni::jobject) -> jni::jobject;
     fn roblox_jni_compat_delete_global_ref(object: jni::jobject);
     fn roblox_jni_compat_delete_local_ref(object: jni::jobject);
-    fn roblox_jni_compat_is_same_object(
-        left: jni::jobject,
-        right: jni::jobject,
-    ) -> jni::jboolean;
+    fn roblox_jni_compat_is_same_object(left: jni::jobject, right: jni::jobject) -> jni::jboolean;
 }
 
 thread_local! {
@@ -74,6 +65,86 @@ fn vm() -> Option<&'static Vm> {
 /// Return the process VM after [`create_vm`] succeeds.
 pub fn process_vm() -> Option<&'static Vm> {
     vm()
+}
+
+/// Return the most recently registered native function for a class/name pair.
+///
+/// # Safety
+/// Both arguments must point to valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roblox_jnivm_find_native(
+    class_name: *const c_char,
+    name: *const c_char,
+) -> *mut c_void {
+    let Some(vm) = vm() else {
+        return ptr::null_mut();
+    };
+    if class_name.is_null() || name.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: the C++ caller passes null-terminated class and method names.
+    let (Ok(class_name), Ok(name)) = (
+        unsafe { CStr::from_ptr(class_name) }.to_str(),
+        unsafe { CStr::from_ptr(name) }.to_str(),
+    ) else {
+        return ptr::null_mut();
+    };
+    vm.find_registered_native(class_name, name)
+        .map_or(ptr::null_mut(), |function| function as *mut c_void)
+}
+
+/// Copy a class's registered native names and addresses into a bounded buffer.
+///
+/// # Safety
+/// `class_name` must point to a valid NUL-terminated UTF-8 string. `out` must
+/// point to `out_len` writable bytes and must not overlap `class_name`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roblox_registered_natives(
+    class_name: *const c_char,
+    out: *mut c_char,
+    out_len: usize,
+) -> i32 {
+    if class_name.is_null() || out.is_null() || out_len == 0 {
+        return -1;
+    }
+    // SAFETY: the caller provides a writable output region of `out_len` bytes.
+    unsafe { *out = 0 };
+
+    let Some(vm) = vm() else {
+        unsafe { copy_c_string("no JNI VM yet", out, out_len) };
+        return -1;
+    };
+    // SAFETY: the caller passes a null-terminated class name.
+    let Ok(class_name) = unsafe { CStr::from_ptr(class_name) }.to_str() else {
+        unsafe { copy_c_string("invalid class name", out, out_len) };
+        return -1;
+    };
+    let Ok(class) = vm.find_class(class_name) else {
+        unsafe { copy_c_string("class not registered", out, out_len) };
+        return 0;
+    };
+    let Some(natives) = vm.registered_natives(class) else {
+        unsafe { copy_c_string("class not registered", out, out_len) };
+        return 0;
+    };
+    let listing = natives
+        .iter()
+        .map(|(name, function)| format!("{name}@{function:#x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    unsafe { copy_c_string(&listing, out, out_len) };
+    i32::try_from(natives.len()).unwrap_or(i32::MAX)
+}
+
+unsafe fn copy_c_string(text: &str, out: *mut c_char, out_len: usize) {
+    let count = text.len().min(out_len.saturating_sub(1));
+    if count > 0 {
+        // SAFETY: `out` has `out_len` writable bytes and source and destination
+        // are independent buffers for the duration of this call.
+        unsafe { ptr::copy_nonoverlapping(text.as_ptr(), out.cast::<u8>(), count) };
+    }
+    // SAFETY: the output length is nonzero at every call site.
+    unsafe { *out.add(count) = 0 };
 }
 
 include!("abi/arrays.rs");
@@ -765,29 +836,6 @@ unsafe extern "system" fn register_natives(
             eprintln!("[jnivm] RegisterNatives {name}{signature} failed: {error}");
             return jni::JNI_ERR;
         }
-        if let Some(class_name) = vm.class_name(class) {
-            let (Ok(class_name), Ok(name), Ok(signature)) = (
-                CString::new(class_name),
-                CString::new(name),
-                CString::new(signature),
-            ) else {
-                return jni::JNI_ERR;
-            };
-            // The runtime's lifecycle driver calls AGDK's registered natives
-            // through its companion libjnivm class table. Keep that table in
-            // sync with the selected Rust JavaVM's RegisterNatives calls.
-            let status = unsafe {
-                roblox_jni_register_native(
-                    class_name.as_ptr(),
-                    name.as_ptr(),
-                    signature.as_ptr(),
-                    method.fnPtr,
-                )
-            };
-            if status != 0 {
-                eprintln!("[jnivm] compatibility VM could not record native registration");
-            }
-        }
     }
     jni::JNI_OK
 }
@@ -853,10 +901,14 @@ unsafe extern "system" fn pop_local_frame(
     };
     let result_is_compat =
         !result.is_null() && unsafe { roblox_jni_compat_reference_kind(result) } != 0;
-    let compat_result = if result_is_compat { result } else { ptr::null_mut() };
+    let compat_result = if result_is_compat {
+        result
+    } else {
+        ptr::null_mut()
+    };
     let compat_result = unsafe { roblox_jni_compat_pop_local_frame(compat_result) };
-    let res_id = (!result.is_null() && !result_is_compat)
-        .then_some(crate::ObjectId(result as usize as u64));
+    let res_id =
+        (!result.is_null() && !result_is_compat).then_some(crate::ObjectId(result as usize as u64));
     match vm.pop_local_frame(&env, res_id) {
         Ok(Some(_)) if result_is_compat => compat_result,
         Ok(Some(id)) => id.0 as usize as jni::jobject,
