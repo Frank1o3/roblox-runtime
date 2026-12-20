@@ -26,7 +26,7 @@
         rustix={version="1", default-features=false, features=["mm", "param", "std"]}
         serde_json="1.0.154"
         ureq="3.5.2"
-        zip={version="9.8.2", default-features=false, features=["deflate"]}
+        zip={version="9.9.0", default-features=false, features=["deflate"]}
 
 [package]
     description="Embeddable Roblox Android runtime for Linux"
@@ -44,8 +44,10 @@
     roblox-jni-bridge.workspace=true
     roblox-linker.workspace=true
     roblox-logging.workspace=true
+    serde={version="1.0.229", features=["derive"]}
     serde_json.workspace=true
     ureq.workspace=true
+    zip.workspace=true
 
 [lints.rust]
     unsafe_code="deny"

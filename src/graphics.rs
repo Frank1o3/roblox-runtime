@@ -5,8 +5,11 @@
 //! exposed to Roblox, and the decision to offer Vulkan or GLES, are runtime
 //! responsibilities.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_int, c_void};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 static VSYNC: AtomicBool = AtomicBool::new(true);
 static OPENGL_SWAP_INTERVAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
@@ -14,6 +17,9 @@ const EGL_TRUE: c_int = 1;
 const EGL_SUCCESS: c_int = 0x3000;
 const EGL_BAD_PARAMETER: c_int = 0x300C;
 const EGL_EXTENSIONS: c_int = 0x3055;
+static OPENGL_SHADER_TYPES: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
+static OPENGL_SHADER_REPLACEMENTS: OnceLock<RwLock<HashMap<String, (u32, Vec<u8>)>>> =
+    OnceLock::new();
 
 pub use roblox_android::native_window::{HostSurface, SurfaceError};
 
@@ -88,6 +94,79 @@ pub fn clear_surface() {
     roblox_graphics_vulkan::set_surface(None);
     roblox_android::native_window::clear();
     crate::webview::clear_pending_request();
+}
+
+/// Set the destination directory for captured Vulkan SPIR-V modules.
+pub fn set_shader_capture_dir(path: &Path) {
+    roblox_graphics_vulkan::set_shader_capture_dir(path);
+}
+
+/// Toggle capture for shader modules created from this point onward.
+pub fn set_shader_capture_enabled(enabled: bool) {
+    roblox_graphics_vulkan::set_shader_capture_enabled(enabled);
+}
+
+/// Load selected OpenGL ES and Vulkan shader packs from ZIP files.
+///
+/// Packs remain in memory while the runtime runs; no files are extracted.
+pub fn configure_shader_packs(
+    opengl_pack: Option<&Path>,
+    vulkan_pack: Option<&Path>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let gl_replacements = match opengl_pack {
+        Some(path) => match crate::shaderpacks::load(path, "opengl") {
+            Ok(pack) => {
+                eprintln!("[graphics] loaded OpenGL shader pack {}", pack.name);
+                pack.replacements
+                    .into_iter()
+                    .filter_map(|(digest, (stage, bytes))| {
+                        let gl_type = match stage.as_str() {
+                            "vertex" => 0x8B31,
+                            "fragment" => 0x8B30,
+                            "compute" => 0x91B9,
+                            "geometry" => 0x8DD9,
+                            "tessellation_control" => 0x8E88,
+                            "tessellation_evaluation" => 0x8E87,
+                            _ => {
+                                errors.push(format!("OpenGL pack has unsupported stage {stage}"));
+                                return None;
+                            }
+                        };
+                        Some((digest, (gl_type, bytes)))
+                    })
+                    .collect()
+            }
+            Err(error) => {
+                errors.push(error);
+                HashMap::new()
+            }
+        },
+        None => HashMap::new(),
+    };
+    *OPENGL_SHADER_REPLACEMENTS
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = gl_replacements;
+
+    let vk_replacements = match vulkan_pack {
+        Some(path) => match crate::shaderpacks::load(path, "vulkan") {
+            Ok(pack) => {
+                eprintln!("[graphics] loaded Vulkan shader pack {}", pack.name);
+                pack.replacements
+                    .into_iter()
+                    .map(|(digest, (_, bytes))| (digest, bytes))
+                    .collect()
+            }
+            Err(error) => {
+                errors.push(error);
+                HashMap::new()
+            }
+        },
+        None => HashMap::new(),
+    };
+    roblox_graphics_vulkan::set_shader_replacements(vk_replacements.into_iter().collect());
+    errors
 }
 
 /// Update the installed client surface after its host window is resized.
@@ -364,7 +443,130 @@ pub(crate) fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
             "eglSwapInterval",
             egl_swap_interval as *const () as *mut c_void,
         ),
+        (
+            "glCreateShader",
+            gl_create_shader as *const () as *mut c_void,
+        ),
+        (
+            "glShaderSource",
+            gl_shader_source as *const () as *mut c_void,
+        ),
     ]
+}
+
+#[allow(unsafe_code)]
+extern "system" fn gl_create_shader(shader_type: u32) -> u32 {
+    let Some(address) = roblox_linker::host_symbol("libGLESv2.so.2", "glCreateShader") else {
+        return 0;
+    };
+    type Function = extern "system" fn(u32) -> u32;
+    // SAFETY: this host symbol is the GLES glCreateShader entry point.
+    let function: Function = unsafe { std::mem::transmute(address) };
+    let shader = function(shader_type);
+    if shader != 0 {
+        let types = OPENGL_SHADER_TYPES.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut types) = types.lock() {
+            types.insert(shader, shader_type);
+        }
+    }
+    shader
+}
+
+#[allow(unsafe_code)]
+extern "system" fn gl_shader_source(
+    shader: u32,
+    count: c_int,
+    strings: *const *const std::ffi::c_char,
+    lengths: *const c_int,
+) {
+    let Some(address) = roblox_linker::host_symbol("libGLESv2.so.2", "glShaderSource") else {
+        return;
+    };
+    type Function = extern "system" fn(u32, c_int, *const *const std::ffi::c_char, *const c_int);
+    // SAFETY: this host symbol has the GLES glShaderSource signature.
+    let function: Function = unsafe { std::mem::transmute(address) };
+    let capture_enabled = roblox_graphics_vulkan::shader_capture_enabled();
+    if capture_enabled
+        || !OPENGL_SHADER_REPLACEMENTS
+            .get_or_init(|| RwLock::new(HashMap::new()))
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    {
+        if let Some(source) = unsafe { collect_gl_shader_source(count, strings, lengths) } {
+            let shader_type = OPENGL_SHADER_TYPES
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .ok()
+                .and_then(|types| types.get(&shader).copied())
+                .unwrap_or(0);
+            if capture_enabled {
+                roblox_graphics_vulkan::capture_gl_shader_source(shader, shader_type, &source);
+            }
+            let digest = source_digest(&source);
+            let replacement = OPENGL_SHADER_REPLACEMENTS
+                .get_or_init(|| RwLock::new(HashMap::new()))
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&digest)
+                .filter(|(stage, _)| *stage == shader_type)
+                .map(|(_, bytes)| bytes.clone());
+            if let Some(replacement) = replacement {
+                let Ok(length) = c_int::try_from(replacement.len()) else {
+                    function(shader, count, strings, lengths);
+                    return;
+                };
+                let pointer = replacement.as_ptr().cast::<std::ffi::c_char>();
+                function(shader, 1, &pointer, &length);
+                eprintln!("[graphics] substituted OpenGL shader source {digest}");
+                return;
+            }
+        }
+    }
+    function(shader, count, strings, lengths);
+}
+
+fn source_digest(bytes: &[u8]) -> String {
+    format!(
+        "{:016x}",
+        bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        })
+    )
+}
+
+#[allow(unsafe_code)]
+unsafe fn collect_gl_shader_source(
+    count: c_int,
+    strings: *const *const std::ffi::c_char,
+    lengths: *const c_int,
+) -> Option<Vec<u8>> {
+    if count <= 0 || strings.is_null() {
+        return None;
+    }
+    // SAFETY: OpenGL's count and strings arguments describe an array of source pointers.
+    let strings = unsafe { std::slice::from_raw_parts(strings, count as usize) };
+    let mut source = Vec::new();
+    for (index, &string) in strings.iter().enumerate() {
+        if string.is_null() {
+            return None;
+        }
+        let length = if lengths.is_null() {
+            -1
+        } else {
+            // SAFETY: OpenGL requires the optional length array to have `count` entries.
+            unsafe { *lengths.add(index) }
+        };
+        if length < 0 {
+            // SAFETY: negative or absent lengths mean this source string is NUL terminated.
+            source.extend_from_slice(unsafe { CStr::from_ptr(string) }.to_bytes());
+        } else {
+            // SAFETY: the supplied nonnegative length bounds the corresponding source string.
+            let part = unsafe { std::slice::from_raw_parts(string.cast::<u8>(), length as usize) };
+            source.extend_from_slice(part);
+        }
+    }
+    Some(source)
 }
 
 /// A requested backend cannot be supplied by the host surface.

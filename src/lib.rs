@@ -25,6 +25,7 @@ pub mod graphics;
 #[allow(unsafe_code)]
 pub mod permissions;
 pub mod session;
+mod shaderpacks;
 mod storage_cleanup;
 mod symbols;
 pub mod webview;
