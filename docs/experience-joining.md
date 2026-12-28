@@ -25,8 +25,34 @@ and translating recognized fields into the measured `Game.launch` shape.
 
 This route is the strongest cause found for late WebView joins. It does not
 establish the cause of a generic experience load hanging after the client
-begins its network handshake. No current Roblox session logs or credentials
-were available in this workspace, so the broader failure was not reproduced.
+begins its network handshake. The later log below narrows one such in-app Home
+join, but still does not establish the cause after the network replicator is
+created.
+
+## Roblox log supplied on 2026-12-28
+
+The later user-supplied client and host logs describe a different path from the
+WebView fix above. The client reports `referral_page:Home`; the host log has no
+`[deeplink]` publish. This was a join initiated from Roblox Home, so changing
+`Linking.detectURL` to `Game.launch` cannot fix this particular run.
+
+The client log records `NetworkClient:Create`, a completed RbxTransport
+handshake, an accepted connection, a created player replicator, and an assigned
+peer id. It then has no nonzero game-loaded callback before the user stopped
+the run. The return to Home and the later network close occur during that
+manual stop; they are not evidence of a Roblox server disconnect. The log
+therefore narrows the stall to after transport acceptance and replicator
+creation, before a loaded experience is reported. It does not distinguish a
+missing server snapshot from a later client/runtime initialization problem.
+
+The host log also exposed a diagnostic false positive: Roblox reports
+`onGameLoaded` / `gameLoadedCallback` with place id 0 for app-shell transitions.
+The watchdog previously treated those callbacks as completed joins. It now
+counts only callbacks with a nonzero place id. The early HTTP 401/403 entries
+precede the logged-in event; a separate 60-second request to a private 10.x
+address times out shortly before the join, but this log does not identify it as
+the game-server connection. The `Unsafe call with no engine context` entry
+occurs during the user's return-to-Home teardown.
 
 ## Lifecycle traced in Rusty BLOX
 
@@ -47,8 +73,9 @@ were available in this workspace, so the broader failure was not reproduced.
 6. Roblox's app shell handles the launch and starts the experience. The
    compatibility layer records `gameActivity_onExperienceStart`.
 7. Roblox reports completion through `NativeHelper.onGameLoaded` or
-   `NativeGLJavaInterface.gameLoadedCallback`. The runtime records either
-   callback as a game-loaded event.
+   `NativeGLJavaInterface.gameLoadedCallback`. The runtime records a callback
+   as a game-loaded event only when its place id is nonzero; place zero is also
+   used for app-shell transitions.
 
 The Android client performs Roblox authentication and server traffic. The
 host's APK updater and saved-cookie identity lookup are separate HTTPS flows;
@@ -102,16 +129,17 @@ does not match Rusty BLOX's in-process architecture.
 
 The runtime README records earlier manual release runs that reached and ran an
 experience, including a later saved-session run after asset-manager fixes.
-Those are historical observations, not a live test of this change. There are
-no Roblox logs in the current local data directory, and this session did not
-have a live authenticated Roblox launch to reproduce the reported wait.
+Those are historical observations, not a live test of the WebView change. The
+2026-12-28 log is a live Home-originated join, but the user stopped it before
+the client reported a loaded place. It therefore does not verify the WebView
+path or identify why the Home-originated join waited after server connection.
 
 URL translation and watchdog state transitions have unit coverage. Cordial
 reports four of four successful `Game.launch` attempts after sign-in, while
-`Linking.detectURL` did not launch in that setup. A live Rusty BLOX join is
-still needed to verify this implementation and each preserved field. When a
-join stalls after `experience start`, inspect Roblox's `FLog::Network`,
-`FLog::GameJoinLoadTime`, and `FLog::Output` entries alongside the new host
-phase logs. A `Game.launch publish returned` log only confirms that the JNI
+`Linking.detectURL` did not launch in that setup. A live Rusty BLOX WebView join
+is still needed to verify that route and each preserved field. For the
+Home-originated stall, the next useful capture needs higher-detail network
+logging around the interval after `Connection accepted` and before the user
+stops the run. A `Game.launch publish returned` log only confirms that the JNI
 call returned; it does not prove that the experience or server connection
 succeeded.

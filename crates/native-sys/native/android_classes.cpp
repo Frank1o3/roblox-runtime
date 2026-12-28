@@ -336,12 +336,12 @@ extern "C" void roblox_textbox_property_changed() {
     g_textbox_property_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
-/// How many times the engine has said a place finished loading, and which one.
+/// How many nonzero places the engine has said finished loading, and which one.
 ///
 /// Two callbacks report it -- `NativeGLJavaInterface::gameLoadedCallback` and
-/// `NativeHelper::onGameLoaded` -- and either is enough to mean "the join
-/// completed", so both bump the same counter rather than the watchdog having to
-/// know which build calls which.
+/// `NativeHelper::onGameLoaded`. The app shell also reports place id 0 during
+/// startup and when returning from an experience; those notifications do not
+/// mean a server join completed and must not clear the host watchdog.
 static std::atomic<unsigned> g_games_loaded{0};
 static std::atomic<unsigned> g_experiences_started{0};
 static std::atomic<long long> g_last_place{0};
@@ -355,6 +355,9 @@ extern "C" unsigned roblox_experiences_started(void) {
 }
 
 extern "C" void roblox_note_game_loaded(long long place_id) {
+    if (place_id <= 0) {
+        return;
+    }
     g_games_loaded.fetch_add(1, std::memory_order_release);
     g_last_place.store(place_id, std::memory_order_release);
 }
@@ -789,9 +792,8 @@ public:
         fprintf(stderr, "[roblox] gameLoadedCallback: place %lld\n",
                 static_cast<long long>(place_id));
         // Recorded as well as printed so the embedding client's join watchdog
-        // can distinguish experience start from load completion. A join that
-        // never completes otherwise leaves the pump running and the window
-        // presenting a screen that simply never changes.
+        // can distinguish experience start from load completion. Place id 0
+        // is the app shell, not an experience completion.
         roblox_note_game_loaded(static_cast<long long>(place_id));
     }
 

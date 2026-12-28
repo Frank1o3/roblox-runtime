@@ -184,7 +184,8 @@ The runtime deliberately does not own APK discovery or application UI.
 The desktop client routes Roblox WebView joins through the engine's
 `Game.launch` message. It preserves the supported place, server, private-server,
 launch-data and join-attempt fields, then observes Roblox's experience-start
-and game-loaded callbacks. The callback watchdog reports a stall but does not
+and nonzero-place game-loaded callbacks; place zero is an app-shell transition,
+not a completed experience. The callback watchdog reports a stall but does not
 retry or replace Roblox's own server networking. A current Cordial investigation
 measured this message succeeding for an in-session launch where
 `Linking.detectURL` was dropped; Rusty BLOX still needs a live join to verify the

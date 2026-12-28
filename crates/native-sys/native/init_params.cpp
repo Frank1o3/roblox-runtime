@@ -1294,9 +1294,8 @@ public:
     static void onGameLoaded(ENV*, Object*, jlong place_id) {
         fprintf(stderr, "[roblox] game loaded: place %lld\n",
                 static_cast<long long>(place_id));
-        // The same counter `gameLoadedCallback` bumps, for the join watchdog.
-        // Both callbacks mean the join completed and different builds have been
-        // seen to call different ones, so the watchdog waits on either.
+        // The shared counter ignores place id 0: Roblox also calls this for
+        // Home/app-shell transitions, which do not mean an experience loaded.
         roblox_note_game_loaded(static_cast<long long>(place_id));
     }
     /// The argument is a session identifier, not a credential — but this

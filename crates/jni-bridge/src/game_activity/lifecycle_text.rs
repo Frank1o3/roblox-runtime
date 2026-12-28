@@ -231,22 +231,38 @@ pub fn experiences_started() -> u32 {
     unsafe { roblox_experiences_started() }
 }
 
-/// How many times the engine has reported a place finished loading.
+/// How many times the engine has reported a nonzero place finished loading.
 ///
-/// Both `gameLoadedCallback` and `onGameLoaded` bump it, because either
-/// means the join completed and different builds have been seen to call
-/// different ones. The join watchdog waits for this to move; it is a count
-/// rather than a flag so a second join in the same session is visible to the
-/// embedding client's join watchdog.
+/// `gameLoadedCallback` and `onGameLoaded` bump it. Place id 0 is ignored
+/// because Roblox reports it for app-shell transitions too. The join watchdog
+/// waits for this count to move, so a Home callback cannot look like a
+/// successful experience join.
 pub fn games_loaded() -> u32 {
     // SAFETY: a plain atomic load on the C++ side.
     unsafe { roblox_games_loaded() }
 }
 
-/// The place id of the most recent load, or 0 if none has been reported.
+/// The most recent nonzero loaded place id, or 0 if none has been reported.
 pub fn last_place() -> i64 {
     // SAFETY: a plain atomic load on the C++ side.
     unsafe { roblox_last_place() }
+}
+
+#[cfg(test)]
+mod join_completion_tests {
+    #[test]
+    fn app_shell_place_zero_does_not_count_as_an_experience_load() {
+        let before_count = super::games_loaded();
+        let before_place = super::last_place();
+
+        super::note_game_loaded(0);
+        assert_eq!(super::games_loaded(), before_count);
+        assert_eq!(super::last_place(), before_place);
+
+        super::note_game_loaded(123_456_789);
+        assert_eq!(super::games_loaded(), before_count + 1);
+        assert_eq!(super::last_place(), 123_456_789);
+    }
 }
 
 /// `NativeGLInterface.nativeGetTextBoxInfo()` — the focused box's geometry
