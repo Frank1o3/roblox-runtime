@@ -40,8 +40,9 @@
 #include <mutex>
 #include <string>
 
-// Defined in android_classes.cpp. Both game-loaded callbacks feed one counter
-// so the join watchdog does not have to know which of them a given build calls.
+// Defined in android_classes.cpp. The lifecycle counters let the host report
+// whether an experience start reached either game-loaded callback.
+extern "C" void roblox_note_experience_started(void);
 extern "C" void roblox_note_game_loaded(long long place_id);
 
 namespace roblox_runtime {
@@ -1288,6 +1289,7 @@ public:
     // announcement is to have received it.
     static void onExperienceStart(ENV*, Object*) {
         fprintf(stderr, "[roblox] experience start\n");
+        roblox_note_experience_started();
     }
     static void onGameLoaded(ENV*, Object*, jlong place_id) {
         fprintf(stderr, "[roblox] game loaded: place %lld\n",

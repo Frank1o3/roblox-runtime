@@ -225,12 +225,19 @@ pub struct RawTextBoxInfo {
 /// `None` is not a zeroed box. A caller must not fall back to drawing an
 /// editor at the origin: an editor in the wrong place reads as a layout bug
 /// and hides the fact that the value never arrived.
+/// How many times the engine has announced that it is starting an experience.
+pub fn experiences_started() -> u32 {
+    // SAFETY: a plain atomic load on the C++ side.
+    unsafe { roblox_experiences_started() }
+}
+
 /// How many times the engine has reported a place finished loading.
 ///
 /// Both `gameLoadedCallback` and `onGameLoaded` bump it, because either
 /// means the join completed and different builds have been seen to call
 /// different ones. The join watchdog waits for this to move; it is a count
-/// rather than a flag so a second join in the same session is visible.
+/// rather than a flag so a second join in the same session is visible to the
+/// embedding client's join watchdog.
 pub fn games_loaded() -> u32 {
     // SAFETY: a plain atomic load on the C++ side.
     unsafe { roblox_games_loaded() }

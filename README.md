@@ -181,6 +181,16 @@ loaded engine to the caller.
 
 The runtime deliberately does not own APK discovery or application UI.
 
+The desktop client routes Roblox WebView joins through the engine's
+`Game.launch` message. It preserves the supported place, server, private-server,
+launch-data and join-attempt fields, then observes Roblox's experience-start
+and game-loaded callbacks. The callback watchdog reports a stall but does not
+retry or replace Roblox's own server networking. A current Cordial investigation
+measured this message succeeding for an in-session launch where
+`Linking.detectURL` was dropped; Rusty BLOX still needs a live join to verify the
+same path end to end. The full trace and reference comparison are in
+[experience-joining.md](docs/experience-joining.md).
+
 ## Building
 
 Requirements for the current build (the Rust-only target is not complete):

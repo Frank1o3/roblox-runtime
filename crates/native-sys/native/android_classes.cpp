@@ -343,7 +343,16 @@ extern "C" void roblox_textbox_property_changed() {
 /// completed", so both bump the same counter rather than the watchdog having to
 /// know which build calls which.
 static std::atomic<unsigned> g_games_loaded{0};
+static std::atomic<unsigned> g_experiences_started{0};
 static std::atomic<long long> g_last_place{0};
+
+extern "C" void roblox_note_experience_started(void) {
+    g_experiences_started.fetch_add(1, std::memory_order_release);
+}
+
+extern "C" unsigned roblox_experiences_started(void) {
+    return g_experiences_started.load(std::memory_order_acquire);
+}
 
 extern "C" void roblox_note_game_loaded(long long place_id) {
     g_games_loaded.fetch_add(1, std::memory_order_release);
@@ -779,11 +788,10 @@ public:
     static void gameLoadedCallback(ENV*, Class*, jlong place_id) {
         fprintf(stderr, "[roblox] gameLoadedCallback: place %lld\n",
                 static_cast<long long>(place_id));
-        // Recorded, not only printed, so the join watchdog in `looper::pump`
-        // has something to wait for. A join roblox-runtime started and the engine
-        // never completed is otherwise invisible: the pump keeps running, the
-        // window keeps presenting the place it was already on, and the user is
-        // left looking at a screen that simply never changes.
+        // Recorded as well as printed so the embedding client's join watchdog
+        // can distinguish experience start from load completion. A join that
+        // never completes otherwise leaves the pump running and the window
+        // presenting a screen that simply never changes.
         roblox_note_game_loaded(static_cast<long long>(place_id));
     }
 

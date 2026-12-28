@@ -336,6 +336,7 @@ unsafe extern "C" {
         err: *mut c_char,
         n: usize,
     ) -> c_int;
+    fn roblox_experiences_started() -> u32;
     fn roblox_games_loaded() -> u32;
     fn roblox_last_place() -> i64;
     fn roblox_note_game_loaded(place_id: i64);
