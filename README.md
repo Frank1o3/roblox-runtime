@@ -188,8 +188,11 @@ and nonzero-place game-loaded callbacks; place zero is an app-shell transition,
 not a completed experience. The callback watchdog reports a stall but does not
 retry or replace Roblox's own server networking. A current Cordial investigation
 measured this message succeeding for an in-session launch where
-`Linking.detectURL` was dropped; Rusty BLOX still needs a live join to verify the
-same path end to end. The full trace and reference comparison are in
+`Linking.detectURL` was dropped, but the latest Rusty BLOX client log rejected
+our earlier payload because it contained an unexpected JSON key. The bridge now
+preserves the client's accepted `gameInstanceId` key instead of renaming it to
+`gameId`; a live join is still needed to verify the corrected payload end to
+end. The full trace and reference comparison are in
 [experience-joining.md](docs/experience-joining.md).
 
 ## Building

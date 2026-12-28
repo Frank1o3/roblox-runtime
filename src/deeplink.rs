@@ -15,22 +15,11 @@ pub fn join_from_webview(engine: &crate::LoadedEngine, url: &str) -> Result<(), 
     let publish = engine
         .symbol("Java_com_roblox_universalapp_messagebus_MessageBus_publishRaw")
         .ok_or_else(|| "Roblox MessageBus.publishRaw is unavailable".to_owned())?;
-    let names = launch
-        .fields
-        .iter()
-        .map(|(name, _)| *name)
-        .collect::<Vec<_>>();
+    let names = launch.message_field_names();
     eprintln!(
-        "[deeplink] publishing Game.launch for place {} (fields: {})",
+        "[deeplink] publishing Game.launch for place {} (payload keys: {})",
         launch.place_id,
-        if names.is_empty() {
-            "placeId".to_owned()
-        } else {
-            std::iter::once("placeId")
-                .chain(names)
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
+        names.join(", ")
     );
     // SAFETY: publishRaw is the engine's static `(String, String) -> void`
     // JNI export. serde_json encoded every launch field in the payload.
@@ -56,6 +45,22 @@ struct GameLaunch {
 }
 
 impl GameLaunch {
+    fn message_field_names(&self) -> Vec<&'static str> {
+        let mut names = vec!["placeId"];
+        for (name, _) in &self.fields {
+            if !names.contains(name) {
+                names.push(name);
+            }
+        }
+        if !names.contains(&"joinAttemptId") {
+            names.push("joinAttemptId");
+        }
+        if !names.contains(&"referralPage") {
+            names.push("referralPage");
+        }
+        names
+    }
+
     fn add(&mut self, name: &'static str, value: String) -> Result<(), String> {
         if name == "placeId" {
             if self.place_id.is_empty() {
@@ -90,12 +95,7 @@ impl GameLaunch {
                 "joinAttemptId" => join_attempt_id = value,
                 "referralPage" => referral_page = value,
                 _ => {
-                    let engine_name = if *name == "gameInstanceId" {
-                        "gameId"
-                    } else {
-                        *name
-                    };
-                    payload.insert(engine_name.into(), serde_json::Value::String(value.clone()));
+                    payload.insert((*name).into(), serde_json::Value::String(value.clone()));
                 }
             }
         }
@@ -351,7 +351,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&message).unwrap(),
             serde_json::json!({
                 "placeId": 12345,
-                "gameId": "01234567-89ab-cdef-0123-456789abcdef",
+                "gameInstanceId": "01234567-89ab-cdef-0123-456789abcdef",
                 "referralPage": "DeepLink",
                 "joinAttemptId": "11111111-1111-4111-8111-111111111111"
             })
@@ -390,11 +390,42 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&message).unwrap(),
             serde_json::json!({
                 "placeId": 42,
-                "gameId": "01234567-89ab-cdef-0123-456789abcdef",
+                "gameInstanceId": "01234567-89ab-cdef-0123-456789abcdef",
                 "launchData": "{\"map\":2}",
                 "referralPage": "DeepLink",
                 "joinAttemptId": "attempt-1"
             })
+        );
+    }
+
+    #[test]
+    fn preserves_client_accepted_game_instance_and_join_metadata_keys() {
+        let launch = parse_game_url(
+            "roblox://experiences/start?placeId=42&gameInstanceId=01234567-89ab-cdef-0123-456789abcdef&joinAttemptId=11111111-1111-4111-8111-111111111111&joinAttemptOrigin=GameDetails",
+        )
+        .unwrap();
+        let message = launch
+            .message_payload("22222222-2222-4222-8222-222222222222")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&message).unwrap(),
+            serde_json::json!({
+                "placeId": 42,
+                "gameInstanceId": "01234567-89ab-cdef-0123-456789abcdef",
+                "referralPage": "DeepLink",
+                "joinAttemptId": "11111111-1111-4111-8111-111111111111",
+                "joinAttemptOrigin": "GameDetails"
+            })
+        );
+        assert_eq!(
+            launch.message_field_names(),
+            [
+                "placeId",
+                "gameInstanceId",
+                "joinAttemptId",
+                "joinAttemptOrigin",
+                "referralPage"
+            ]
         );
     }
 
