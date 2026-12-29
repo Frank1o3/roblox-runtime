@@ -67,6 +67,13 @@ pub fn process_vm() -> Option<&'static Vm> {
     vm()
 }
 
+/// Return a registered JNI native from the Rust-owned VM.
+pub fn registered_native(class_name: &str, name: &str) -> Option<*mut c_void> {
+    vm()?
+        .find_registered_native(class_name, name)
+        .map(|function| function as *mut c_void)
+}
+
 /// Return the most recently registered native function for a class/name pair.
 ///
 /// # Safety
@@ -368,6 +375,23 @@ pub fn new_opaque_object(class_name: &str) -> Result<*mut c_void, String> {
         .new_local_object(&env, class, crate::ObjectValue::Opaque)
         .map_err(|error| error.to_string())?;
     Ok(object.0 as usize as *mut c_void)
+}
+
+/// Allocate a process-lifetime opaque object reference in the Rust VM.
+pub fn new_global_opaque_object(class_name: &str) -> Result<*mut c_void, String> {
+    let vm = vm().ok_or("Rust JavaVM has not been created")?;
+    let class = vm
+        .find_or_define_class(class_name)
+        .map_err(|error| error.to_string())?;
+    let env = attached_thread_env(vm);
+    let local = vm
+        .new_local_object(&env, class, ObjectValue::Opaque)
+        .map_err(|error| error.to_string())?;
+    let global = vm
+        .new_global_ref(&env, local)
+        .map_err(|error| error.to_string())?;
+    let _ = vm.delete_local_ref(&env, local);
+    Ok(global.raw() as usize as *mut c_void)
 }
 
 /// Return a class reference from the Rust VM, creating the class placeholder

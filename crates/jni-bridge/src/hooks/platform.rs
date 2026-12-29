@@ -3,10 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 
-unsafe extern "C" {
-    fn roblox_get_display_physical_mm(width_mm: *mut i32, height_mm: *mut i32);
-}
-
 #[derive(Default)]
 struct PreferenceEditor {
     owner: String,
@@ -65,6 +61,27 @@ fn install_platform_methods(vm: &Vm) -> Result<(), String> {
             context_get_shared_preferences,
         )?;
     }
+    install_instance_builtin(
+        vm,
+        application,
+        "getProcessName",
+        "()Ljava/lang/String;",
+        application_get_process_name,
+    )?;
+    install_instance_builtin(
+        vm,
+        activity,
+        "getDisplayMetrics",
+        "()Landroid/util/DisplayMetrics;",
+        invalid_get_display_metrics,
+    )?;
+    install_instance_builtin(
+        vm,
+        activity,
+        "getResources",
+        "()Landroid/content/res/Resources;",
+        invalid_get_resources,
+    )?;
     install_instance_builtin(
         vm,
         context,
@@ -177,17 +194,20 @@ fn install_platform_methods(vm: &Vm) -> Result<(), String> {
     Ok(())
 }
 
+fn application_get_process_name(
+    vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    java_string(vm, "com.roblox.client", "android/app/Application")
+}
+
 fn device_utils_physical_size(
     vm: &Vm,
     _receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
-    let mut width_mm = 0;
-    let mut height_mm = 0;
-    // The native runtime owns the same atomic dimensions used by the C++
-    // DeviceUtils implementation. Zero means that the output's physical size
-    // is unknown, for which the reference returns null.
-    unsafe { roblox_get_display_physical_mm(&mut width_mm, &mut height_mm) };
+    let (width_mm, height_mm) = display_physical_mm();
     if width_mm <= 0 || height_mm <= 0 {
         return JniValue::Object(None);
     }

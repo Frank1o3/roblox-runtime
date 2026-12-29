@@ -1,10 +1,13 @@
-// Classes the engine looks up and roblox-runtime answered with nothing.
+// Android Java compatibility classes for observed engine lookups.
 //
 // A `RBX_RUNTIME_JNI_TRACE=ON` capture of a landing-page run shows the engine
 // asking libjnivm for 39 distinct classes. Seven of them had no implementation
 // anywhere in `native/`. Five are here; the two djinni local-storage ones
 // (`ILocalStorageHandlerCore$CppProxy`, `com/snapchat/djinni/NativeObjectManager`)
 // belong to the RbxStorage investigation and are deliberately not touched here.
+// A later experience-start capture observed `android/os/Build` fields and
+// `android/os/Debug.isDebuggerConnected`; those are now answered below in both
+// JNI compatibility paths.
 //
 // **Why registering a class matters even when nothing calls its methods.**
 // libjnivm invents a class when `FindClass` misses, and an invented class
@@ -17,10 +20,11 @@
 // more dangerous of the two because it looks fine.
 //
 // **What is deliberately not hooked, and why that is the honest choice.**
-// Only one method across all five is actually invoked on a landing-page run --
+// Only one method across the original five is actually invoked on a landing-page run --
 // `NetworkUtils.getPublicIPv4Addresseses`, measured, twice. Everything else is
-// `FindClass`-only. Hooking a method nothing calls means inventing a return
-// value with no observation to check it against, and AGENTS.md's rule is that
+// `FindClass`-only in that capture. The later Build and Debug calls are hooked
+// because they were observed on an experience-start run. Hooking an unobserved
+// method means inventing a return value with no observation to check it against, and AGENTS.md's rule is that
 // a stub which reports success is worse than one which reports failure,
 // because the engine proceeds on an answer that is not true and fails
 // somewhere with no relationship to the cause.
@@ -320,6 +324,53 @@ public:
     }
 };
 
+/// `android.os.Debug.isDebuggerConnected()`. The experience-start capture on
+/// 2026-12-28 observed this query after the client had been waiting for a
+/// loaded place. This host process has no Android JDWP debugger attached.
+class AndroidDebug : public Object {
+public:
+    static jboolean isDebuggerConnected(ENV*, Class*) { return JNI_FALSE; }
+
+    static void Register(ENV* env) {
+        env->GetClass<AndroidDebug>("android/os/Debug");
+        env->GetClass("android/os/Debug")
+            ->Hook(env, "isDebuggerConnected", &AndroidDebug::isDebuggerConnected);
+    }
+};
+
+/// `android.os.Build`, with the static fields observed during the
+/// 2026-12-28 experience-start capture. Keep the device-shaped fields tied to
+/// the same profile as InitParams and WebRTC's BuildInfo; use the runtime's
+/// own name for build identifiers that do not describe host Android hardware.
+class AndroidBuild : public Object {
+public:
+#define BUILD_FIELD(name, value)                                               \
+    static std::shared_ptr<String> name(ENV*, Class*) {                        \
+        return S(value);                                                       \
+    }
+    BUILD_FIELD(BRAND, device_profile().brand)
+    BUILD_FIELD(MANUFACTURER, device_profile().manufacturer)
+    BUILD_FIELD(MODEL, device_profile().model)
+    BUILD_FIELD(DEVICE, device_profile().device)
+    BUILD_FIELD(PRODUCT, device_profile().product)
+    BUILD_FIELD(BOARD, "roblox-runtime")
+    BUILD_FIELD(BOOTLOADER, "roblox-runtime")
+    BUILD_FIELD(FINGERPRINT, "roblox-runtime")
+    BUILD_FIELD(HARDWARE, "roblox-runtime")
+    BUILD_FIELD(TAGS, "roblox-runtime")
+    BUILD_FIELD(USER, "roblox-runtime")
+#undef BUILD_FIELD
+
+    static void Register(ENV* env) {
+        env->GetClass<AndroidBuild>("android/os/Build");
+        auto c = env->GetClass("android/os/Build");
+#define F(name) c->HookGetterFunction(env, #name, &AndroidBuild::name)
+        F(BRAND); F(MANUFACTURER); F(MODEL); F(DEVICE); F(PRODUCT); F(BOARD);
+        F(BOOTLOADER); F(FINGERPRINT); F(HARDWARE); F(TAGS); F(USER);
+#undef F
+    }
+};
+
 } // namespace
 
 /// Registered from `register_platform_classes`, which already runs at the
@@ -338,6 +389,8 @@ void register_unanswered_classes(ENV* env) {
     AppRtcDeviceWrapper::Register(env);
     MemStorageConnection::Register(env);
     WebRtcBuildInfo::Register(env);
+    AndroidDebug::Register(env);
+    AndroidBuild::Register(env);
 }
 
 } // namespace roblox_runtime

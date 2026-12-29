@@ -2,10 +2,6 @@
 
 static GAME_LOADED_CALLBACK: OnceLock<extern "C" fn(i64)> = OnceLock::new();
 
-unsafe extern "C" {
-    fn roblox_textbox_property_changed();
-}
-
 pub fn set_game_loaded_callback(callback: extern "C" fn(i64)) -> Result<(), &'static str> {
     GAME_LOADED_CALLBACK
         .set(callback)
@@ -44,7 +40,9 @@ fn native_helper_app_ready(
     _receiver: Option<jnivm::ObjectId>,
     args: &[JniValue],
 ) -> JniValue {
-    eprintln!("[roblox] app ready: {}", native_helper_string(vm, args, 0));
+    let state = native_helper_string(vm, args, 0);
+    eprintln!("[roblox] app ready: {state}");
+    notify_app_ready(&state);
     JniValue::Void
 }
 
@@ -54,6 +52,7 @@ fn native_helper_experience_start(
     _args: &[JniValue],
 ) -> JniValue {
     eprintln!("[roblox] experience start");
+    note_experience_started();
     JniValue::Void
 }
 
@@ -92,9 +91,7 @@ fn native_helper_lua_text_box_property_changed(
     _receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
-    // SAFETY: this callback only increments the runtime's atomic textbox
-    // property generation; it is safe from the engine's worker threads.
-    unsafe { roblox_textbox_property_changed() };
+    textbox_property_changed();
     JniValue::Void
 }
 
@@ -104,10 +101,9 @@ fn native_helper_logged_in(
     args: &[JniValue],
 ) -> JniValue {
     // This is a session identifier; mirror the C++ bridge and never print it.
-    eprintln!(
-        "[roblox] logged in ({} bytes, not shown)",
-        native_helper_string(vm, args, 0).len()
-    );
+    let payload = native_helper_string(vm, args, 0);
+    eprintln!("[roblox] logged in ({} bytes, not shown)", payload.len());
+    notify_logged_in(&payload);
     JniValue::Void
 }
 
@@ -138,7 +134,15 @@ macro_rules! native_helper_notice {
 }
 
 native_helper_notice!(native_helper_engine_initialized, "engine initialised");
-native_helper_notice!(native_helper_logged_out, "logged out");
+fn native_helper_logged_out(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    eprintln!("[roblox] logged out");
+    notify_logged_out();
+    JniValue::Void
+}
 native_helper_notice!(native_helper_account_switched, "account switched");
 native_helper_notice!(native_helper_lua_app_returned, "lua app returned");
 native_helper_notice!(native_helper_restart_lua_app, "lua app restart requested");

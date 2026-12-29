@@ -234,7 +234,7 @@ and verify start/stop/release transitions before removing those C++ hooks.
 | --- | --- | --- |
 | `jni_shim.cpp` | Rust owns JavaVM creation, `JNIEnv` access, `JNI_OnLoad`, and the native-registration registry; GameActivity native lookup now queries Rust directly | **Remaining:** compatibility VM class/object hooks, C++ reference/frame fallback operations, class-dump diagnostics, and target-ABI `va_list` decoding still use this shim/libjnivm |
 | `android_classes.cpp` (2,037) | `roblox_register_android_classes` + 20 textbox/identity/app-ready exports; 10+ classes (StringBridge, DeviceStaticParams, NativeTextBoxInfo, NativeGL/Locale/UserJavaInterface, LoggingProtocol, SessionReporter, VideoCodecCapability, MediaCodecInfoUtils, BuildVersion…) | port reached Java hooks to `crates/jni-bridge`; state sinks remain in their subsystem APIs where applicable |
-| `game_activity.cpp` (2,134) | 36 externs driving AGDK lifecycle/input/IME/gamepad; registers GameActivity/MotionEvent/KeyEvent/State/InputConnection/AssetManager/Configuration/ClassLoader; queries Rust-owned RegisterNatives entries for direct host callbacks | keep Rust caller drivers in `crates/jni-bridge/game_activity`; migrate remaining required class/object behavior based on observed calls |
+| `game_activity.cpp` | AGDK touch/scroll, text/IME, lifecycle, surface, and startup drivers; registers GameActivity/MotionEvent/KeyEvent/State/InputConnection/AssetManager/Configuration/ClassLoader; queries Rust-owned RegisterNatives entries for direct host callbacks. Primitive mouse, keyboard, touch, keyboard-size, and gamepad JNI calls now use the Rust VM directly. | keep Rust caller drivers in `crates/jni-bridge/game_activity`; migrate remaining required class/object behavior based on observed calls |
 | `init_params.cpp` (3,100) | 31 externs; ~19 classes (DisplayMetrics, Configuration, Point, DeviceUtils, Insets, Surface, Map/ArrayList/List, Locale, LocaleList, NativeFlagsInitResult, JSONObject, ClientLocalFlags, NativeHelper, LocalStorageManager, Resources, Activity, DeviceParams, PlatformParams, InitParams, StartAppParams) | port only reached hooks to `crates/jni-bridge`; verify descriptors against dex and runtime traces |
 | `accessibility.cpp` (802) | 7 externs + AT-SPI bridge structs; measured dead on Android | **Ported to Rust** in `crates/jni-bridge/src/accessibility.rs`; its node/event state and JNI hooks are Rust-owned, and the C++ translation unit is removed. The client AT-SPI transport remains separate. |
 | `cookies.cpp` (280) | 3 externs; JNICookieProtocol classes | port JNI registration to `crates/jni-bridge`; cookie handling remains in the owning session/service API and must never log cookie values |
@@ -335,6 +335,51 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
   `NewGlobalRef` warning or `FMOD.getAssetManager` lookup. This is a compatibility
   bridge, not a pure-Rust replacement: C++ still owns these objects and still
   implements most Android/GameActivity/service hooks.
+
+### Direct primitive input JNI calls (2026-12-28)
+
+- `NativeInputInterface.nativePassMouseMove`, `nativePassMouseButton`,
+  `nativePassMouseWheel`, `nativePassInput`, and all six gamepad natives, plus
+  `NativeGLInterface.nativePassKeyEvent` and `updateKeyboardSize`, are invoked
+  by `roblox-jni-bridge` with the primary Rust VM's `JNIEnv` and class reference.
+- Their twelve C++ forwarding functions were removed from
+  `crates/native-sys/native/game_activity.cpp`. These event paths no longer
+  pass the primary VM's registered native functions a `JNIEnv` from the
+  companion VM. AGDK text/object event and lifecycle drivers still use the
+  compatibility bridge while their Rust parity work remains.
+- Direct calls now pass through typed functions in
+  `jni_call_boundary.cpp`, which preserve the former C++ `try`/`catch` behavior
+  and report standard and non-standard exceptions to Rust. The CMake boundary
+  check exercises normal return, `std::exception`, and unknown exception paths.
+- `cargo check --workspace --locked` builds the shim and runs its CMake
+  post-build checks. Live input parity remains pending.
+
+### Rust-owned text-box query path
+
+- `NativeGLInterface.nativeGetTextBoxInfo()` now runs with the Rust VM's
+  `JNIEnv` and class reference. Its returned object is read from the same Rust
+  constructor registry that creates `NativeTextBoxInfo`; the enclosing Rust
+  local frame is popped on success, null return, and native exception.
+- Removed the C++ object cast and `process_env()` use from
+  `android_classes.cpp`. The C++ `NativeTextBoxInfo` registration remains in
+  the companion VM for other legacy callers, so this retires one driver path,
+  not the companion VM or all object ownership fallbacks.
+- The shared C++ exception boundary now also handles object-returning JNI
+  natives and checks that exception path in its CMake test.
+
+### Rust-owned text delivery
+
+- `NativeGLInterface.syncTextboxTextAndCursorPosition2` and `nativePassText`
+  now receive Rust VM strings and class references inside a bounded local
+  frame. Their C++ string-construction/forwarding functions were removed from
+  `game_activity.cpp`; exceptions still return through the typed C++ boundary.
+- `GameActivity.onTextInputEventNative` now receives a Rust `State` object
+  whose text, selection, and no-composition fields are populated in the Rust
+  VM. The native pointer comes from Rust's `RegisterNatives` registry, and the
+  C++ text-input object builder/forwarder was removed.
+- The AGDK `InputConnection` object callbacks and other GameActivity lifecycle
+  callbacks remain on the compatibility VM and are the next object-driver
+  migration slice.
 
 ### B.1 Descriptor verification
 

@@ -1,9 +1,4 @@
 // JNI field accessors share one typed store keyed by field ID and receiver.
-unsafe extern "C" {
-    fn roblox_ime_state_text(output: *mut std::ffi::c_char, capacity: i32) -> i32;
-    fn roblox_ime_state_selection(start: *mut i32, end: *mut i32);
-    fn roblox_ime_state_composition(start: *mut i32, end: *mut i32);
-}
 
 fn field_receiver(object: jni::jobject) -> Option<crate::ObjectId> {
     (!object.is_null()).then_some(crate::ObjectId(object as usize as u64))
@@ -12,9 +7,6 @@ fn field_receiver(object: jni::jobject) -> Option<crate::ObjectId> {
 fn read_field(field: jni::jfieldID, receiver: Option<crate::ObjectId>) -> Option<JniValue> {
     let Some(vm) = vm() else { return None };
     let field = crate::FieldId(field as usize as u64);
-    if let Some(value) = read_game_text_input_state(vm, field, receiver) {
-        return Some(value);
-    }
     if vm.field_value_is_set(field, receiver) {
         return match vm.field_value(field, receiver) {
             Ok(value) => Some(value),
@@ -32,71 +24,13 @@ fn read_field(field: jni::jfieldID, receiver: Option<crate::ObjectId>) -> Option
     vm.field_value(field, receiver).ok()
 }
 
-/// `GameTextInput.State` is created by the companion VM, so its `jobject`
-/// cannot be read from the Rust VM's per-object field table. The companion
-/// `InputConnection.setState` hook already copies the complete state into the
-/// runtime's shared IME snapshot; expose that snapshot through Rust's JNI
-/// field table instead of making repeated, unsuccessful C++ field lookups.
-fn read_game_text_input_state(
-    vm: &Vm,
-    field: crate::FieldId,
-    receiver: Option<crate::ObjectId>,
-) -> Option<JniValue> {
-    let Some(_receiver) = receiver else { return None };
-    let (class_name, name, descriptor, is_static) = vm.field_info(field)?;
-    if class_name != "com/google/androidgamesdk/gametextinput/State" || is_static {
-        return None;
-    }
-
-    let value = match name.as_str() {
-        "text" if descriptor == "Ljava/lang/String;" => {
-            let mut bytes = vec![0i8; 4096];
-            // SAFETY: `bytes` has the advertised writable capacity.
-            let length = unsafe { roblox_ime_state_text(bytes.as_mut_ptr(), bytes.len() as i32) };
-            if length < 0 {
-                return Some(JniValue::Object(None));
-            }
-            let raw = bytes[..(length as usize).min(bytes.len().saturating_sub(1))]
-                .iter()
-                .map(|byte| *byte as u8)
-                .collect::<Vec<_>>();
-            let text = String::from_utf8_lossy(&raw);
-            let env = attached_thread_env(vm);
-            let class = vm.find_or_define_class("java/lang/String").ok()?;
-            let object = vm
-                .new_local_object(
-                    &env,
-                    class,
-                    crate::ObjectValue::String(text.encode_utf16().collect()),
-                )
-                .ok()?;
-            JniValue::Object(Some(object))
-        }
-        "selectionStart" | "selectionEnd"
-            if descriptor == "I" =>
-        {
-            let (mut start, mut end) = (0, 0);
-            // SAFETY: both out-parameters are valid for this synchronous call.
-            unsafe { roblox_ime_state_selection(&mut start, &mut end) };
-            JniValue::Int(if name == "selectionStart" { start } else { end })
-        }
-        "composingRegionStart" | "composingRegionEnd" if descriptor == "I" => {
-            let (mut start, mut end) = (-1, -1);
-            // SAFETY: both out-parameters are valid for this synchronous call.
-            unsafe { roblox_ime_state_composition(&mut start, &mut end) };
-            JniValue::Int(if name == "composingRegionStart" { start } else { end })
-        }
-        _ => return None,
-    };
-
-    Some(value)
-}
-
 fn write_field(field: jni::jfieldID, receiver: Option<crate::ObjectId>, value: JniValue) {
     let Some(vm) = vm() else { return };
-    if let Err(error) =
-        vm.set_field_value(crate::FieldId(field as usize as u64), receiver, value.clone())
-    {
+    if let Err(error) = vm.set_field_value(
+        crate::FieldId(field as usize as u64),
+        receiver,
+        value.clone(),
+    ) {
         eprintln!("[jnivm] unimplemented field access: {error}");
         return;
     }
@@ -236,8 +170,12 @@ unsafe extern "system" fn get_static_object_field(
     _class: jni::jclass,
     field: jni::jfieldID,
 ) -> jni::jobject {
-    let Some(vm) = vm() else { return ptr::null_mut() };
-    let Some(env) = env_token(vm, raw_env) else { return ptr::null_mut() };
+    let Some(vm) = vm() else {
+        return ptr::null_mut();
+    };
+    let Some(env) = env_token(vm, raw_env) else {
+        return ptr::null_mut();
+    };
     match read_field(field, None) {
         Some(JniValue::Object(Some(id))) => match vm.clone_local_ref(&env, id.0) {
             Ok(reference) => reference.0 as usize as jni::jobject,

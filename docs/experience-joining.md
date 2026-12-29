@@ -58,7 +58,7 @@ address times out shortly before the join, but this log does not identify it as
 the game-server connection. The `Unsafe call with no engine context` entry
 occurs during the user's return-to-Home teardown.
 
-## Two new attempts and the WebView publish
+## Earlier Home attempts and the WebView publish
 
 The two newest client logs each show a Home-originated join for the same place:
 `referral_page:Home`, then `NetworkClient:Create`, a completed RbxTransport
@@ -74,8 +74,122 @@ join start. That is an asynchronous client-side payload rejection, not proof
 that the launch worked. Zword's analysis of the client parser shows that
 `gameInstanceId` and `referralPage` are accepted keys, but `gameId` is not.
 Rusty BLOX's serializer had renamed the selected instance field to `gameId`; it
-now preserves `gameInstanceId`. The client log omits the rejected key text, so
-a fresh run is still needed to confirm the correction end to end.
+now preserves `gameInstanceId`. The later WebView run below shows the corrected
+payload was accepted and the client began joining the requested place. It still
+does not establish that the selected server id itself was honored or that the
+experience finished loading.
+
+## Latest WebView-selected server attempt on 2026-12-28
+
+The host capture records the WebView page loading, then
+`forwarding Roblox WebView server join to the running client` and publishing
+`Game.launch` for place `299659045` with `gameInstanceId` in the payload. The
+Player log,
+`2.749.0.1427_20261228T230639Z_Player_64926_last.log`, records
+`referral_page:DeepLink` for that same place and no `Unexpected key in JSON`
+rejection. The client calls `launchUGCGame`, enters the `UGCGame` stage, and
+reports that the experience scripts are loaded. It then creates
+`NetworkClient`, completes the RbxTransport handshake, accepts the server
+connection, creates a player replicator, initializes its schema, and assigns
+peer id 638. The WebView launch payload is therefore accepted through server
+connection, though the logs do not prove Roblox honored the specific selected
+server id or loaded the experience.
+
+The user returned to the app about 23 seconds after that connection. The log
+records `returnToLuaApp`, `Client:Disconnect`, then the app-shell callback
+`onGameLoaded: placeId:0`. It contains no callback for place `299659045` and no
+server timeout or disconnect before the manual return. `Join snapshot timer` is
+a metric in the network log, not a game-loaded confirmation. The later
+`Sent play session success` belongs to the return-to-app transition.
+
+The older 22:46 Home attempt is the one that actually reached Roblox's timeout:
+at 308 seconds the client logged `Lost connection to server due to timeout` and
+entered `IASPE`. The separate 60-second HTTP/WebSocket timeout to
+`10.110.101.222:5052` happened much earlier while the RbxTransport connection
+remained open for over four more minutes, so this log does not identify that
+private-address request as the game-server connection or the direct cause of
+the timeout. The 23:03 Home attempt was manually stopped after 138 seconds.
+
+The local reference projects do not establish the missing cause. Cordial's
+handover says it implemented five experience lifecycle callbacks and the
+callback set did not change its separate 60-second disconnect. Mocktail's
+network readiness gate treats the target-place callback as a later milestone
+after the accepted connection, replicator, and schema events; that is a useful
+diagnostic boundary, not evidence that a callback is the cause. Cordial now
+defaults to its `roblox-app` device profile, but its platform notes say that
+profile did not explain its earlier disconnect and do not establish an
+in-experience loading effect. Rusty BLOX still defaults to `pc-windows-11`, as
+shown by this run's `ROBLOX Windows App` user agent. That difference is a
+possible controlled comparison, not a demonstrated fix.
+
+## `roblox-app` profile run
+
+The next host capture, from a launch with
+`RBX_RUNTIME_DEVICE_PROFILE=roblox-app`, confirms that the override took
+effect: InitParams reports `platform=Android` and a `RobloxApp` user agent.
+The host again reports no target-place callback at 30 seconds. After that
+reminder, the engine tries `android/os/Debug.isDebuggerConnected()` and reads
+`android/os/Build` fields `BOARD`, `BOOTLOADER`, `BRAND`, `DEVICE`,
+`FINGERPRINT`, `HARDWARE`, `MODEL`, `PRODUCT`, `TAGS`, and `USER`. At that
+point Rusty BLOX answered only `Build.MANUFACTURER` and `Build.VERSION.SDK_INT`;
+the remaining observed lookups returned JNI defaults. Cordial's reference
+implements these fields and answers `isDebuggerConnected()` with false. Rusty
+BLOX now implements the same observed surface, sourcing model/device/product
+from the configured profile and using `roblox-runtime` for build labels that
+do not describe actual host Android hardware. This closes a confirmed JNI gap,
+but the first host-only capture did not prove that it caused the loading stall.
+The next run produced a matching Player log, recorded below.
+
+## Follow-up `roblox-app` run with Player log
+
+The 2026-12-29 UTC run used `RBX_RUNTIME_DEVICE_PROFILE=roblox-app` and joined
+place `299659045` from Home. The host output no longer reports unresolved
+`android/os/Debug.isDebuggerConnected()` or Android `Build` field lookups, so
+the compatibility implementation is active. It still reports no target-place
+game-loaded callback at every watchdog interval through 301 seconds after
+experience start.
+
+The matching Player log records `NetworkClient:Create`, selects
+`RbxTransport`, completes its handshake with UDMUX address `128.116.48.33`
+port `62119`, accepts the connection, creates a replicator, assigns peer id
+`106`, and logs `Join snapshot timer: 1.231261`. It never records a nonzero
+`onGameLoaded` callback. At Player-log elapsed time `345.294` seconds, about
+`300.6` seconds after the join at elapsed time `44.695`, Roblox disconnects
+with `Lost connection to server due to timeout`. The host's leave callback
+follows about ten seconds later. This confirms launch dispatch and an accepted
+server connection, but the experience still does not finish loading.
+
+There is also a 60-second HTTP/WebSocket timeout to
+`http://10.110.101.222:5052`. That private-address request is distinct from the
+logged RbxTransport UDMUX endpoint; the log does not identify it as the game
+connection or establish that it caused the timeout. A Wayland
+`wl_shm.create_pool` bad-file-descriptor error occurs during process shutdown,
+after the leave and return callbacks, so it does not explain the earlier
+network timeout.
+
+## Two attempts in one run on 2026-12-29
+
+The Player log `2.749.0.1427_20261229T002017Z_Player_5686e_last.log` contains
+two joins to place `299659045`. The first has an empty `referral_page`, starts
+at elapsed time `16.911`, is accepted at `17.074`, assigns peer id `146`, and
+logs `Join snapshot timer: 0.454402`. The client returns to the app at
+`83.696` and disconnects at `83.709`, about 66.8 seconds after the join. There
+is no server-timeout entry before that manual return.
+
+The second is a WebView `DeepLink` join. The host records `Game.launch`, and
+the Player log records the launch request, then joins the same place and the
+same job id (`0da489e1-21f5-45e4-8e6e-6fff9a34cd0f`) through the same UDMUX
+endpoint. It is accepted at elapsed time `101.984`, assigns peer id `151`, and
+logs `Join snapshot timer: 0.796071`. The client disconnects at `123.488`,
+about 21.7 seconds later. Again, there is no nonzero game-loaded callback or
+server-timeout entry before the manual return. Both paths reach the same
+post-acceptance stall; the second was stopped too early to confirm whether it
+would later hit Roblox's timeout.
+
+During the first attempt, the same private-address HTTP/WebSocket request to
+`10.110.101.222:5052` times out at elapsed time `60.99`, while the game-server
+RbxTransport remains connected until the user's return at `83.7`. This makes
+the request a separate symptom in this capture; its role is still unknown.
 
 ## Lifecycle traced in Rusty BLOX
 
@@ -111,8 +225,11 @@ neither is the place-join handshake.
 - Preserve place, game instance, access code, link code, reserved server access
   code, launch data, and join-attempt fields.
 - Preserve `gameInstanceId` rather than renaming it to `gameId`, which the
-  client's `LAUNCH_GAME` parser rejects. The corrected shape has not yet had a
-  live retest.
+  client's `LAUNCH_GAME` parser rejects. The latest DeepLink attempt proceeds
+  into `UGCGame` and connects to the target server, verifying dispatch through
+  server acceptance; it does not verify a loaded experience.
+- Answer the observed Android `Build` fields and `Debug.isDebuggerConnected`
+  queries in both JNI compatibility paths with profile-consistent values.
 - Reject malformed and duplicate server-selecting fields rather than joining a
   different server without telling the user.
 - Keep the browser `gameinfo` ticket out of the already-authenticated Android
@@ -155,17 +272,29 @@ does not match Rusty BLOX's in-process architecture.
 
 The runtime README records earlier manual release runs that reached and ran an
 experience, including a later saved-session run after asset-manager fixes.
-Those are historical observations, not a live test of the WebView change. The
-2026-12-28 log is a live Home-originated join, but the user stopped it before
-the client reported a loaded place. It therefore does not verify the WebView
-path or identify why the Home-originated join waited after server connection.
+Those are historical observations, not evidence that the current join works.
+The latest Home-originated and WebView `DeepLink` attempts both reached server
+acceptance but were manually stopped before a nonzero game-loaded callback.
+The earlier `roblox-app` run did reach Roblox's timeout about 300 seconds after
+server acceptance. The Build/debugger compatibility responses are active in
+these later attempts, so they did not by themselves resolve the stall. The
+cause remains unconfirmed.
+
+Reference evidence does not show the same failure in the other projects.
+Cordial's notes describe a separate 60-second disconnect that its lifecycle
+callbacks did not change, as well as a distinct launch-message issue that
+`Game.launch` fixed in its measured attempts. Eclipse's notes cover launch
+forwarding and log parsing but do not record this post-acceptance timeout.
+Mocktail's readiness gate is a design reference, not a verified end-to-end
+Roblox join. These comparisons cannot establish a shared cause.
 
 URL translation and watchdog state transitions have unit coverage. Zword's
 analysis of the installed client identifies `gameId` as an unsupported
-`LAUNCH_GAME` key and `gameInstanceId` as the accepted field; Rusty BLOX now
-preserves that name. A live WebView join with the corrected payload is still
-needed. For the Home-originated stall, the next useful capture needs higher-
-detail network logging around the interval after `Connection accepted` and
-before the user stops the run. A `Game.launch publish returned` log only
-confirms that the JNI call returned; it does not prove that the app shell
-accepted the launch.
+`LAUNCH_GAME` key and `gameInstanceId` as the accepted field; the latest
+WebView-selected server attempt confirms the payload is accepted and reaches
+server connection. This verifies dispatch through server acceptance, not the
+selected instance or experience load. For the remaining stall, the next useful
+capture needs higher-detail network and DataModel progress around the interval
+after `Connection accepted` and before return or timeout. A `Game.launch publish
+returned` log only confirms that the JNI call returned; it does not prove that
+the app shell accepted the launch.

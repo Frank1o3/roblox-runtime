@@ -1980,8 +1980,8 @@ void register_init_params_classes(ENV* env) {
     DeviceUtils::Register(env);
     WindowInsetsCompatType::Register(env);
     AndroidActivity::Register(env);
-    // These classes are registered by register_game_activity_classes, which runs
-    // first; only the descriptor-correct hook belongs here.
+    // GameActivity and Configuration live in the Rust VM now; GetClass creates
+    // placeholders in the companion VM until init_params.cpp is migrated too.
     if (auto cfg = env->GetClass("android/content/res/Configuration")) {
         cfg->HookInstanceFunction(env, "getLocales", &configuration_get_locales);
     }

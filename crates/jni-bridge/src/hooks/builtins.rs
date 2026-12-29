@@ -2,48 +2,161 @@
 use std::net::UdpSocket;
 use std::time::Instant;
 
-static STARTUP_BOOTSTRAP: OnceLock<extern "C" fn()> = OnceLock::new();
+static STARTUP_BOOTSTRAP: Mutex<Option<extern "C" fn()>> = Mutex::new(None);
 static TEXT_BOX_INFO: OnceLock<Mutex<HashMap<jnivm::ObjectId, NativeTextBoxInfo>>> =
     OnceLock::new();
+static MOTION_EVENTS: OnceLock<Mutex<HashMap<jnivm::ObjectId, MotionEventData>>> =
+    OnceLock::new();
+static KEY_EVENTS: OnceLock<Mutex<HashMap<jnivm::ObjectId, KeyEventData>>> = OnceLock::new();
+static COOKIE_HOST_SINK: Mutex<Option<unsafe extern "C" fn(*const std::ffi::c_char)>> =
+    Mutex::new(None);
 static MESSAGEBUS_CONNECTION_HANDLES: OnceLock<Mutex<HashMap<jnivm::ObjectId, i64>>> =
     OnceLock::new();
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NativeTextBoxInfo {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    font_size: f32,
-    multiline: i32,
-    x_alignment: i32,
-    y_alignment: i32,
-    text_color: i32,
-    font: i32,
-    text_input_type: i32,
-    return_key_type: i32,
-    manual_focus_release: i32,
-    text_wrapped: i32,
-    z14: i32,
+pub(crate) fn set_cookie_host_sink(sink: Option<unsafe extern "C" fn(*const std::ffi::c_char)>) {
+    *COOKIE_HOST_SINK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
 }
 
-unsafe extern "C" {
-    fn roblox_textbox_last_built(info: *const NativeTextBoxInfo);
-    fn roblox_textbox_focused(
-        handle: i64,
-        text: *const std::ffi::c_char,
-        info: *const NativeTextBoxInfo,
-    );
-    fn roblox_textbox_blurred();
+fn cookie_host_of(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |index| index + 3);
+    let rest = &url[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host_port = authority
+        .rfind('@')
+        .map_or(authority, |index| &authority[index + 1..]);
+    match host_port.rfind(':') {
+        Some(index) if !host_port.contains(']') => &host_port[..index],
+        _ => host_port,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MotionPointer {
+    pub(crate) id: i32,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MotionEventData {
+    pub(crate) device_id: i32,
+    pub(crate) source: i32,
+    pub(crate) action: i32,
+    pub(crate) event_time: i64,
+    pub(crate) down_time: i64,
+    pub(crate) flags: i32,
+    pub(crate) meta_state: i32,
+    pub(crate) action_button: i32,
+    pub(crate) button_state: i32,
+    pub(crate) tool_type: i32,
+    pub(crate) vscroll: f32,
+    pub(crate) hscroll: f32,
+    pub(crate) pointers: Vec<MotionPointer>,
+}
+
+impl MotionEventData {
+    fn pointer_at(&self, index: i32) -> MotionPointer {
+        if index >= 0 {
+            if let Some(pointer) = self.pointers.get(index as usize) {
+                return *pointer;
+            }
+        }
+        self.pointers.first().copied().unwrap_or(MotionPointer {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyEventData {
+    pub(crate) device_id: i32,
+    pub(crate) source: i32,
+    pub(crate) action: i32,
+    pub(crate) event_time: i64,
+    pub(crate) down_time: i64,
+    pub(crate) flags: i32,
+    pub(crate) meta_state: i32,
+    pub(crate) modifiers: i32,
+    pub(crate) repeat_count: i32,
+    pub(crate) key_code: i32,
+    pub(crate) scan_code: i32,
+    pub(crate) unicode_char: i32,
+}
+
+pub(crate) fn insert_motion_event(object: jnivm::ObjectId, event: MotionEventData) {
+    MOTION_EVENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(object, event);
+}
+
+pub(crate) fn remove_motion_event(object: jnivm::ObjectId) {
+    if let Some(map) = MOTION_EVENTS.get() {
+        map.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&object);
+    }
+}
+
+pub(crate) fn insert_key_event(object: jnivm::ObjectId, event: KeyEventData) {
+    KEY_EVENTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(object, event);
+}
+
+pub(crate) fn remove_key_event(object: jnivm::ObjectId) {
+    if let Some(map) = KEY_EVENTS.get() {
+        map.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&object);
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct NativeTextBoxInfo {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) font_size: f32,
+    pub(crate) multiline: i32,
+    pub(crate) x_alignment: i32,
+    pub(crate) y_alignment: i32,
+    pub(crate) text_color: i32,
+    pub(crate) font: i32,
+    pub(crate) text_input_type: i32,
+    pub(crate) return_key_type: i32,
+    pub(crate) manual_focus_release: i32,
+    pub(crate) text_wrapped: i32,
+    pub(crate) z14: i32,
 }
 
 /// Install the runtime-owned startup callback for the Rust VM's Java-side
 /// `GameActivity.bootstrapTheApp()` hook.
 pub fn set_startup_bootstrap(callback: extern "C" fn()) -> Result<(), &'static str> {
-    STARTUP_BOOTSTRAP
-        .set(callback)
-        .map_err(|_| "Rust JNI startup bootstrap is already installed")
+    let mut slot = STARTUP_BOOTSTRAP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_some() {
+        return Err("Rust JNI startup bootstrap is already installed");
+    }
+    *slot = Some(callback);
+    Ok(())
+}
+
+pub(crate) fn override_startup_bootstrap(callback: Option<extern "C" fn()>) {
+    *STARTUP_BOOTSTRAP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = callback;
 }
 
 fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
@@ -110,26 +223,27 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         .register_class("com/roblox/engine/jni/user/NativeUserJavaInterface")
         .map_err(|error| error.to_string())?;
     for method_name in ["getUserId"] {
-        install_builtin(vm, user, method_name, "()J", anonymous_user_id)?;
+        install_builtin(vm, user, method_name, "()J", user_id_hook)?;
     }
-    for method_name in ["getIsUnder13", "getHasRobloxSubscription"] {
-        install_builtin(vm, user, method_name, "()Z", anonymous_user_boolean)?;
+    for (method_name, handler) in [
+        ("getIsUnder13", user_under13_hook as jnivm::MethodHandler),
+        ("getHasRobloxSubscription", user_subscription_hook),
+    ] {
+        install_builtin(vm, user, method_name, "()Z", handler)?;
     }
     install_builtin(
         vm,
         user,
         "getMembershipType",
         "()I",
-        anonymous_user_membership,
+        user_membership_hook,
     )?;
-    for method_name in ["getUsername", "getDisplayName", "getAlternateName"] {
-        install_builtin(
-            vm,
-            user,
-            method_name,
-            "()Ljava/lang/String;",
-            anonymous_user_string,
-        )?;
+    for (method_name, handler) in [
+        ("getUsername", user_username_hook as jnivm::MethodHandler),
+        ("getDisplayName", user_display_name_hook),
+        ("getAlternateName", anonymous_user_string),
+    ] {
+        install_builtin(vm, user, method_name, "()Ljava/lang/String;", handler)?;
     }
     install_builtin(
         vm,
@@ -670,31 +784,34 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         vm.register_field(text_state, name, descriptor, false)
             .map_err(|error| error.to_string())?;
     }
-    let input_connection = vm
-        .register_class("com/google/androidgamesdk/gametextinput/InputConnection")
-        .map_err(|error| error.to_string())?;
-    for (name, descriptor) in [
-        (
+    for class_name in [
+        "com/google/androidgamesdk/gametextinput/InputConnection",
+        "InputConnection",
+    ] {
+        let input_connection = vm
+            .register_class(class_name)
+            .map_err(|error| error.to_string())?;
+        install_instance_builtin(
+            vm,
+            input_connection,
             "setState",
             "(Lcom/google/androidgamesdk/gametextinput/State;)V",
-        ),
-        ("setSoftKeyboardActive", "(ZI)V"),
-        ("restartInput", "()V"),
-    ] {
-        register_unhandled_instance(vm, input_connection, name, descriptor)?;
-    }
-    let input_connection_bare = vm
-        .register_class("InputConnection")
-        .map_err(|error| error.to_string())?;
-    for (name, descriptor) in [
-        (
-            "setState",
-            "(Lcom/google/androidgamesdk/gametextinput/State;)V",
-        ),
-        ("setSoftKeyboardActive", "(ZI)V"),
-        ("restartInput", "()V"),
-    ] {
-        register_unhandled_instance(vm, input_connection_bare, name, descriptor)?;
+            input_connection_set_state,
+        )?;
+        install_instance_builtin(
+            vm,
+            input_connection,
+            "setSoftKeyboardActive",
+            "(ZI)V",
+            input_connection_set_soft_keyboard_active,
+        )?;
+        install_instance_builtin(
+            vm,
+            input_connection,
+            "restartInput",
+            "()V",
+            input_connection_restart_input,
+        )?;
     }
 
     let message_bus = vm
@@ -743,66 +860,80 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         )?;
     }
 
-    // AGDK resolves these accessors while registering GameActivity, before it
-    // receives any input. Runtime-created event objects are backed by the
-    // companion C++ VM, whose reference implementations provide their values.
+    let cookie_handler = vm
+        .register_class("com/roblox/universalapp/cookie/JNICookieProtocol$OnSetCookieHandler")
+        .map_err(|e| e.to_string())?;
+    install_instance_builtin(
+        vm,
+        cookie_handler,
+        "onSetCookie",
+        "([Ljava/lang/String;Ljava/lang/String;)V",
+        on_set_cookie_handler,
+    )?;
+
+    vm.register_class("android/view/Surface")
+        .map_err(|e| e.to_string())?;
+    // AGDK resolves these accessors while registering GameActivity and invokes
+    // them on Rust-owned event objects built in `game_activity`.
     let motion = vm
         .register_class("android/view/MotionEvent")
         .map_err(|e| e.to_string())?;
-    for (name, descriptor) in [
-        ("getDeviceId", "()I"),
-        ("getSource", "()I"),
-        ("getAction", "()I"),
-        ("getEventTime", "()J"),
-        ("getDownTime", "()J"),
-        ("getFlags", "()I"),
-        ("getMetaState", "()I"),
-        ("getActionButton", "()I"),
-        ("getButtonState", "()I"),
-        ("getClassification", "()I"),
-        ("getEdgeFlags", "()I"),
-        ("getHistorySize", "()I"),
-        ("getHistoricalEventTime", "(I)J"),
-        ("getPointerCount", "()I"),
-        ("getPointerId", "(I)I"),
-        ("getToolType", "(I)I"),
-        ("getRawX", "(I)F"),
-        ("getRawY", "(I)F"),
-        ("getXPrecision", "()F"),
-        ("getYPrecision", "()F"),
-        ("getAxisValue", "(II)F"),
-        ("getHistoricalAxisValue", "(III)F"),
+    for (name, descriptor, handler) in [
+        ("getDeviceId", "()I", motion_get_device_id as jnivm::MethodHandler),
+        ("getSource", "()I", motion_get_source),
+        ("getAction", "()I", motion_get_action),
+        ("getEventTime", "()J", motion_get_event_time),
+        ("getDownTime", "()J", motion_get_down_time),
+        ("getFlags", "()I", motion_get_flags),
+        ("getMetaState", "()I", motion_get_meta_state),
+        ("getActionButton", "()I", motion_get_action_button),
+        ("getButtonState", "()I", motion_get_button_state),
+        ("getClassification", "()I", motion_zero_int),
+        ("getEdgeFlags", "()I", motion_zero_int),
+        ("getHistorySize", "()I", motion_zero_int),
+        ("getHistoricalEventTime", "(I)J", motion_get_event_time),
+        ("getPointerCount", "()I", motion_get_pointer_count),
+        ("getPointerId", "(I)I", motion_get_pointer_id),
+        ("getToolType", "(I)I", motion_get_tool_type),
+        ("getRawX", "(I)F", motion_get_raw_x),
+        ("getRawY", "(I)F", motion_get_raw_y),
+        ("getXPrecision", "()F", motion_one_float),
+        ("getYPrecision", "()F", motion_one_float),
+        ("getAxisValue", "(II)F", motion_get_axis_value),
+        ("getHistoricalAxisValue", "(III)F", motion_zero_float),
     ] {
-        register_unhandled_instance(vm, motion, name, descriptor)?;
+        install_instance_builtin(vm, motion, name, descriptor, handler)?;
     }
     let key = vm
         .register_class("android/view/KeyEvent")
         .map_err(|e| e.to_string())?;
-    for (name, descriptor) in [
-        ("getDeviceId", "()I"),
-        ("getSource", "()I"),
-        ("getAction", "()I"),
-        ("getEventTime", "()J"),
-        ("getDownTime", "()J"),
-        ("getFlags", "()I"),
-        ("getMetaState", "()I"),
-        ("getModifiers", "()I"),
-        ("getRepeatCount", "()I"),
-        ("getKeyCode", "()I"),
-        ("getScanCode", "()I"),
-        ("getUnicodeChar", "()I"),
+    for (name, descriptor, handler) in [
+        ("getDeviceId", "()I", key_get_device_id as jnivm::MethodHandler),
+        ("getSource", "()I", key_get_source),
+        ("getAction", "()I", key_get_action),
+        ("getEventTime", "()J", key_get_event_time),
+        ("getDownTime", "()J", key_get_down_time),
+        ("getFlags", "()I", key_get_flags),
+        ("getMetaState", "()I", key_get_meta_state),
+        ("getModifiers", "()I", key_get_modifiers),
+        ("getRepeatCount", "()I", key_get_repeat_count),
+        ("getKeyCode", "()I", key_get_key_code),
+        ("getScanCode", "()I", key_get_scan_code),
+        ("getUnicodeChar", "()I", key_get_unicode_char),
     ] {
-        register_unhandled_instance(vm, key, name, descriptor)?;
+        install_instance_builtin(vm, key, name, descriptor, handler)?;
     }
 
     install_platform_methods(vm)?;
+    install_init_params_classes(vm)?;
     install_fmod_methods(vm)?;
     install_audio_methods(vm)?;
     install_flags_methods(vm)?;
     install_system_dialog_singleton(vm)?;
     install_system_dialog_methods(vm)?;
     install_system_theme(vm)?;
-    install_build_manufacturer(vm)?;
+    install_android_build(vm)?;
+    install_android_debug(vm)?;
     install_quote_interface(vm)?;
     install_native_purchase_context(vm)?;
 
@@ -1005,22 +1136,70 @@ fn install_system_theme(vm: &Vm) -> Result<(), String> {
     )
 }
 
-fn install_build_manufacturer(vm: &Vm) -> Result<(), String> {
+fn install_android_build(vm: &Vm) -> Result<(), String> {
     let class = vm
         .register_class("android/os/Build")
         .map_err(|error| error.to_string())?;
-    let field = vm
-        .register_field(class, "MANUFACTURER", "Ljava/lang/String;", true)
-        .map_err(|error| error.to_string())?;
-    let JniValue::Object(Some(manufacturer)) = java_string(vm, "roblox-runtime", "Build") else {
-        return Err("could not allocate android/os/Build.MANUFACTURER".into());
-    };
     let env = attached_thread_env(vm);
-    let manufacturer = vm
-        .new_global_ref(&env, manufacturer)
+    let profile = std::env::var("RBX_RUNTIME_DEVICE_PROFILE")
+        .unwrap_or_else(|_| "pc-windows-11".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+    let (model, device, product) = match profile.as_str() {
+        "roblox-app" | "app" | "roblox" | "android-tablet" | "android" | "tablet" => {
+            ("roblox-runtime", "roblox-runtime", "roblox-runtime")
+        }
+        _ => ("Windows 11 PC", "roblox_pc", "roblox_pc"),
+    };
+    let fields = [
+        ("BRAND", "roblox-runtime"),
+        ("MANUFACTURER", "roblox-runtime"),
+        ("MODEL", model),
+        ("DEVICE", device),
+        ("PRODUCT", product),
+        ("BOARD", "roblox-runtime"),
+        ("BOOTLOADER", "roblox-runtime"),
+        ("FINGERPRINT", "roblox-runtime"),
+        ("HARDWARE", "roblox-runtime"),
+        ("TAGS", "roblox-runtime"),
+        ("USER", "roblox-runtime"),
+    ];
+    for (name, value) in fields {
+        let field = vm
+            .register_field(class, name, "Ljava/lang/String;", true)
+            .map_err(|error| error.to_string())?;
+        let JniValue::Object(Some(value)) = java_string(vm, value, "Build") else {
+            return Err(format!("could not allocate android/os/Build.{name}"));
+        };
+        let value = vm
+            .new_global_ref(&env, value)
+            .map_err(|error| error.to_string())?;
+        vm.set_field_value(field, None, JniValue::Object(Some(value)))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn install_android_debug(vm: &Vm) -> Result<(), String> {
+    let class = vm
+        .register_class("android/os/Debug")
         .map_err(|error| error.to_string())?;
-    vm.set_field_value(field, None, JniValue::Object(Some(manufacturer)))
-        .map_err(|error| error.to_string())
+    install_builtin(
+        vm,
+        class,
+        "isDebuggerConnected",
+        "()Z",
+        android_debugger_connected,
+    )
+}
+
+fn android_debugger_connected(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    // The client has no Android JDWP debugger attached to this host process.
+    JniValue::Boolean(false)
 }
 
 fn install_quote_interface(vm: &Vm) -> Result<(), String> {
@@ -1096,10 +1275,83 @@ fn native_text_box_info_init(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(object, info);
-    // SAFETY: the pointer refers to a stack value with the exact C ABI layout
-    // shared with crates/native-sys/native/android_classes.cpp, which copies it before return.
-    unsafe { roblox_textbox_last_built(&info) };
+    textbox_last_built(info);
     JniValue::Object(Some(object))
+}
+
+pub(crate) fn take_native_text_box_info(object: jnivm::ObjectId) -> Option<NativeTextBoxInfo> {
+    TEXT_BOX_INFO
+        .get()?
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&object)
+}
+
+fn input_connection_set_state(
+    vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
+    let Some(JniValue::Object(Some(state))) = args.first() else {
+        return JniValue::Void;
+    };
+    let Ok(class) = vm.find_class("com/google/androidgamesdk/gametextinput/State") else {
+        return JniValue::Void;
+    };
+    let field = |name, descriptor| vm.find_field(class, name, descriptor, false).ok();
+    let text = field("text", "Ljava/lang/String;")
+        .and_then(|field| vm.field_value(field, Some(*state)).ok())
+        .and_then(|value| match value {
+            JniValue::Object(Some(object)) => {
+                let env = attached_thread_env(vm);
+                match vm.object_value(&env, object).ok()? {
+                    jnivm::ObjectValue::String(units) => Some(String::from_utf16_lossy(&units)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let integer = |name| {
+        field(name, "I")
+            .and_then(|field| vm.field_value(field, Some(*state)).ok())
+            .and_then(|value| match value {
+                JniValue::Int(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    crate::game_activity::update_ime_state(
+        text,
+        integer("selectionStart"),
+        integer("selectionEnd"),
+        integer("composingRegionStart"),
+        integer("composingRegionEnd"),
+    );
+    JniValue::Void
+}
+
+fn input_connection_set_soft_keyboard_active(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
+    let active = matches!(args.first(), Some(JniValue::Boolean(true)));
+    let flags = match args.get(1) {
+        Some(JniValue::Int(flags)) => *flags,
+        _ => 0,
+    };
+    crate::game_activity::set_ime_soft_keyboard_active(active, flags);
+    JniValue::Void
+}
+
+fn input_connection_restart_input(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    crate::game_activity::restart_ime_input();
+    JniValue::Void
 }
 
 impl NativeTextBoxInfo {
@@ -1166,18 +1418,18 @@ fn native_helper_show_keyboard(
         Some(JniValue::Object(Some(array))) => {
             let env = attached_thread_env(vm);
             match vm.object_value(&env, *array) {
-                Ok(jnivm::ObjectValue::ByteArray(bytes)) => bytes
-                    .into_iter()
-                    .map(|byte| byte as u8)
-                    .take_while(|byte| *byte != 0)
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
+                Ok(jnivm::ObjectValue::ByteArray(bytes)) => {
+                    let bytes: Vec<u8> = bytes
+                        .into_iter()
+                        .map(|byte| byte as u8)
+                        .take_while(|byte| *byte != 0)
+                        .collect();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                _ => String::new(),
             }
         }
-        _ => Vec::new(),
-    };
-    let Ok(text) = CString::new(text) else {
-        return JniValue::Void;
+        _ => String::new(),
     };
     let info = match args.get(3) {
         Some(JniValue::Object(Some(object))) => TEXT_BOX_INFO
@@ -1188,11 +1440,7 @@ fn native_helper_show_keyboard(
             .copied(),
         _ => None,
     };
-    let info_ptr = info
-        .as_ref()
-        .map_or(std::ptr::null(), |info| info as *const NativeTextBoxInfo);
-    // SAFETY: `text` and optional `info` stay alive for the synchronous copy.
-    unsafe { roblox_textbox_focused(handle, text.as_ptr(), info_ptr) };
+    textbox_focused(handle, &text, info);
     JniValue::Void
 }
 
@@ -1201,8 +1449,7 @@ fn native_helper_hide_keyboard(
     _receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
-    // SAFETY: the C++ callback takes no pointers and updates its focus state.
-    unsafe { roblox_textbox_blurred() };
+    textbox_blurred();
     JniValue::Void
 }
 
@@ -1318,6 +1565,7 @@ fn invalid_get_display_metrics(
     _receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
+    let (width, height) = display_size();
     let value = new_opaque_local(vm, "android/util/DisplayMetrics");
     let JniValue::Object(Some(object)) = value else {
         return value;
@@ -1325,8 +1573,18 @@ fn invalid_get_display_metrics(
     let Ok(class) = vm.find_or_define_class("android/util/DisplayMetrics") else {
         return JniValue::Object(Some(object));
     };
-    if let Ok(field) = vm.resolve_field(class, "density", "F", false) {
-        let _ = vm.set_field_value(field, Some(object), JniValue::Float(1.0));
+    for (name, descriptor, field_value) in [
+        ("density", "F", JniValue::Float(1.0)),
+        ("scaledDensity", "F", JniValue::Float(1.0)),
+        ("xdpi", "F", JniValue::Float(96.0)),
+        ("ydpi", "F", JniValue::Float(96.0)),
+        ("densityDpi", "I", JniValue::Int(160)),
+        ("widthPixels", "I", JniValue::Int(width)),
+        ("heightPixels", "I", JniValue::Int(height)),
+    ] {
+        if let Ok(field) = vm.resolve_field(class, name, descriptor, false) {
+            let _ = vm.set_field_value(field, Some(object), field_value);
+        }
     }
     JniValue::Object(Some(object))
 }
@@ -1340,12 +1598,185 @@ fn invalid_get_native_helper(
 }
 
 fn invalid_bootstrap(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
-    if let Some(callback) = STARTUP_BOOTSTRAP.get() {
+    let callback = *STARTUP_BOOTSTRAP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(callback) = callback {
         callback();
     } else {
         eprintln!("[jnivm] Invalid.bootstrapTheApp has no Rust host bootstrap callback");
     }
     JniValue::Void
+}
+
+fn with_motion_event<R>(receiver: Option<jnivm::ObjectId>, f: impl FnOnce(&MotionEventData) -> R) -> Option<R> {
+    let id = receiver?;
+    let map = MOTION_EVENTS.get()?;
+    let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&id).map(f)
+}
+
+fn with_key_event<R>(receiver: Option<jnivm::ObjectId>, f: impl FnOnce(&KeyEventData) -> R) -> Option<R> {
+    let id = receiver?;
+    let map = KEY_EVENTS.get()?;
+    let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&id).map(f)
+}
+
+fn on_set_cookie_handler(
+    vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
+    let sink = *COOKIE_HOST_SINK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(sink) = sink else {
+        return JniValue::Void;
+    };
+    let url = native_helper_string(vm, args, 1);
+    let host = cookie_host_of(&url);
+    if !host.is_empty() {
+        if let Ok(host) = CString::new(host) {
+            // SAFETY: host is a NUL-terminated host string; cookie values in
+            // args[0] are never read or forwarded.
+            unsafe { sink(host.as_ptr()) };
+        }
+    }
+    JniValue::Void
+}
+
+fn motion_zero_int(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(0)
+}
+
+fn motion_zero_float(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Float(0.0)
+}
+
+fn motion_one_float(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Float(1.0)
+}
+
+fn motion_get_device_id(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.device_id).unwrap_or(0))
+}
+
+fn motion_get_source(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.source).unwrap_or(0))
+}
+
+fn motion_get_action(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.action).unwrap_or(0))
+}
+
+fn motion_get_event_time(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Long(with_motion_event(receiver, |event| event.event_time).unwrap_or(0))
+}
+
+fn motion_get_down_time(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Long(with_motion_event(receiver, |event| event.down_time).unwrap_or(0))
+}
+
+fn motion_get_flags(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.flags).unwrap_or(0))
+}
+
+fn motion_get_meta_state(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.meta_state).unwrap_or(0))
+}
+
+fn motion_get_action_button(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.action_button).unwrap_or(0))
+}
+
+fn motion_get_button_state(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.button_state).unwrap_or(0))
+}
+
+fn motion_get_pointer_count(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.pointers.len() as i32).unwrap_or(0))
+}
+
+fn motion_get_pointer_id(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValue]) -> JniValue {
+    let index = int_arg(args, 0).unwrap_or(0);
+    JniValue::Int(with_motion_event(receiver, |event| event.pointer_at(index).id).unwrap_or(0))
+}
+
+fn motion_get_tool_type(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_motion_event(receiver, |event| event.tool_type).unwrap_or(0))
+}
+
+fn motion_get_raw_x(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValue]) -> JniValue {
+    let index = int_arg(args, 0).unwrap_or(0);
+    JniValue::Float(with_motion_event(receiver, |event| event.pointer_at(index).x).unwrap_or(0.0))
+}
+
+fn motion_get_raw_y(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValue]) -> JniValue {
+    let index = int_arg(args, 0).unwrap_or(0);
+    JniValue::Float(with_motion_event(receiver, |event| event.pointer_at(index).y).unwrap_or(0.0))
+}
+
+fn motion_get_axis_value(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValue]) -> JniValue {
+    let axis = int_arg(args, 0).unwrap_or(-1);
+    let index = int_arg(args, 1).unwrap_or(0);
+    let value = with_motion_event(receiver, |event| match axis {
+        0 => event.pointer_at(index).x,
+        1 => event.pointer_at(index).y,
+        9 => event.vscroll,
+        10 => event.hscroll,
+        _ => 0.0,
+    })
+    .unwrap_or(0.0);
+    JniValue::Float(value)
+}
+
+fn key_get_device_id(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.device_id).unwrap_or(0))
+}
+
+fn key_get_source(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.source).unwrap_or(0))
+}
+
+fn key_get_action(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.action).unwrap_or(0))
+}
+
+fn key_get_event_time(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Long(with_key_event(receiver, |event| event.event_time).unwrap_or(0))
+}
+
+fn key_get_down_time(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Long(with_key_event(receiver, |event| event.down_time).unwrap_or(0))
+}
+
+fn key_get_flags(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.flags).unwrap_or(0))
+}
+
+fn key_get_meta_state(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.meta_state).unwrap_or(0))
+}
+
+fn key_get_modifiers(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.modifiers).unwrap_or(0))
+}
+
+fn key_get_repeat_count(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.repeat_count).unwrap_or(0))
+}
+
+fn key_get_key_code(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.key_code).unwrap_or(0))
+}
+
+fn key_get_scan_code(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.scan_code).unwrap_or(0))
+}
+
+fn key_get_unicode_char(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Int(with_key_event(receiver, |event| event.unicode_char).unwrap_or(0))
 }
 
 fn zero_insets(vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
@@ -1610,20 +2041,50 @@ fn anonymous_user_id(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniV
     JniValue::Long(0)
 }
 
-fn anonymous_user_boolean(
-    _vm: &Vm,
-    _receiver: Option<jnivm::ObjectId>,
-    _args: &[JniValue],
-) -> JniValue {
-    JniValue::Boolean(false)
+fn user_id_hook(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+    JniValue::Long(identity_snapshot().user_id)
 }
 
-fn anonymous_user_membership(
+fn user_under13_hook(
     _vm: &Vm,
     _receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
-    JniValue::Int(0)
+    JniValue::Boolean(identity_snapshot().is_under13)
+}
+
+fn user_subscription_hook(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    JniValue::Boolean(identity_snapshot().has_subscription)
+}
+
+fn user_membership_hook(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    JniValue::Int(identity_snapshot().membership_type)
+}
+
+fn user_username_hook(
+    vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    let name = identity_snapshot().username;
+    java_string(vm, &name, "NativeUserJavaInterface")
+}
+
+fn user_display_name_hook(
+    vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    let state = identity_snapshot();
+    java_string(vm, state.effective_display_name(), "NativeUserJavaInterface")
 }
 
 fn anonymous_user_string(
@@ -1639,20 +2100,8 @@ fn platform_name_string(
     _receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
-    let name = if let Ok(name) = std::env::var("RBX_RUNTIME_PLATFORM_NAME") {
-        name
-    } else {
-        match std::env::var("RBX_RUNTIME_DEVICE_PROFILE")
-            .unwrap_or_else(|_| "pc-windows-11".to_owned())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "roblox-app" | "app" | "roblox" | "android-tablet" | "android" | "tablet" => {
-                "Android".to_owned()
-            }
-            _ => "Windows".to_owned(),
-        }
-    };
+    let name = std::env::var("RBX_RUNTIME_PLATFORM_NAME")
+        .unwrap_or_else(|_| device_platform_name().to_owned());
     java_string(vm, &name, "NativeUserJavaInterface")
 }
 

@@ -5,7 +5,6 @@
 
 extern "C" void roblox_register_android_classes(void* env);
 namespace roblox_runtime {
-void register_game_activity_classes(jnivm::ENV* env);
 void register_init_params_classes(jnivm::ENV* env);
 }
 
@@ -46,7 +45,6 @@ bool initialize_compat_vm() {
     }
     g_vm = std::make_unique<jnivm::VM>();
     roblox_register_android_classes(g_vm->GetEnv().get());
-    roblox_runtime::register_game_activity_classes(g_vm->GetEnv().get());
     roblox_runtime::register_init_params_classes(g_vm->GetEnv().get());
     g_compat_vm = g_vm->GetJavaVM();
     return true;

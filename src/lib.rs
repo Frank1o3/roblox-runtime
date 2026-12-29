@@ -560,7 +560,7 @@ impl LoadedEngine {
             .symbol("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode")
             .ok_or(JniError::MissingGameActivityInit)?;
         let env = jnivm::current_env().ok_or(JniError::JniNotInitialized)?;
-        let activity = jnivm::new_opaque_object("com/google/androidgamesdk/GameActivity")
+        let activity = roblox_jni_bridge::game_activity::shared_activity_ref()
             .map_err(JniError::JniVm)?;
         let internal = jnivm::new_string_ref(internal_path).map_err(JniError::JniVm)?;
         let obb = jnivm::new_string_ref(obb_path).map_err(JniError::JniVm)?;

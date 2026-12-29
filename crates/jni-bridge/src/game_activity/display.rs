@@ -13,60 +13,53 @@
 /// behaviour, because a runtime started without the shell has no better
 /// answer and guessing dark would be as wrong as guessing light.
 pub fn set_ui_mode_night(night: i32) {
-    // SAFETY: stores an int into an atomic on the C++ side; no ownership.
-    unsafe { roblox_set_ui_mode_night(night as c_int) }
+    crate::hooks::set_ui_mode_night(night);
 }
 
 pub fn set_display_size(width: i32, height: i32) {
-    // SAFETY: writes two ints behind a mutex-free but single-threaded
-    // startup path, the same one `set_init_params` already runs on.
-    unsafe { roblox_set_display_size(width as c_int, height as c_int) }
+    crate::hooks::set_display_size(width, height);
 }
 
 /// The display's physical size in millimetres, for
 /// `DeviceUtils.getScreenPhysicalSizeInMillimeters`.
-///
-/// Zero means "not known", which is a state the engine has its own branch
-/// for -- see the class in `crates/native-sys/native/init_params.cpp`. Passing zero is
-/// therefore correct rather than a failure to call this.
 pub fn set_display_physical_mm(width_mm: i32, height_mm: i32) {
-    // SAFETY: two ints into a setter that only stores them.
-    unsafe { roblox_set_display_physical_mm(width_mm as c_int, height_mm as c_int) }
+    crate::hooks::set_display_physical_mm(width_mm, height_mm);
 }
 
 /// `FlagJniInterface.nativeGetFInt(String, int)I` — ask the engine what a
 /// flag actually holds, rather than inferring it from behaviour.
-///
-/// `fallback` comes back when the name is not a registered flag, so a
-/// sentinel separates "the engine has this set to 0" from "the engine has
-/// never heard of it". roblox-runtime spent a session unable to tell those apart
-/// for `FLogNativeDM`; see docs/analysis/flag-init.md §22.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and string references.
 pub unsafe fn get_fint(native: *mut c_void, name: &str, fallback: i32) -> Result<i32, String> {
-    let cn = CString::new(name).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    let mut out: c_int = 0;
-    // SAFETY: `native` is the exported JNI native; all buffers outlive the call.
-    let rc = unsafe {
-        roblox_get_fint(
-            native,
-            cn.as_ptr(),
-            fallback as c_int,
-            &mut out as *mut c_int,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(out) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or nativeGetFInt is not exported".into());
+    }
+    with_rust_local_frame(8, |env| {
+        let class = jnivm::class_ref("com/roblox/client/flags/FlagJniInterface")?;
+        let name_ref = jnivm::new_string_ref(name)?;
+        let mut out = 0i32;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (Ljava/lang/String;I)I method.
+        let rc = unsafe {
+            roblox_jni_invoke_string_int_ret_int(
+                native,
+                env,
+                class,
+                name_ref,
+                fallback,
+                &mut out,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)?;
+        Ok(out)
+    })
 }
 
 /// `NativeGLInterface.nativePostClientSettingsLoadedInitialization3(List)V`
@@ -78,80 +71,101 @@ pub unsafe fn get_fint(native: *mut c_void, name: &str, fallback: i32) -> Result
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and list references.
 pub unsafe fn post_client_settings_loaded(native: *mut c_void) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: as above.
-    let rc = unsafe {
-        roblox_post_client_settings_loaded(native, err.as_mut_ptr() as *mut c_char, err.len())
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err(
+            "no JavaVM, or nativePostClientSettingsLoadedInitialization3 is not exported".into(),
+        );
+    }
+    with_rust_local_frame(8, |env| {
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let list = jnivm::new_opaque_object("java/util/ArrayList")?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (Ljava/util/List;)V method.
+        let rc = unsafe {
+            roblox_jni_invoke_object_void(
+                native,
+                env,
+                class,
+                list,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
 /// `MainGameActivity.nativePreloadFlagOverrides(String)V` — takes whatever
-/// JSON text is given and hands it straight through, so candidate shapes
-/// can be compared by their effect on the flags verdict / JNI trace.
+/// JSON text is given and hands it straight through.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, instance, and string refs.
 pub unsafe fn preload_flag_overrides(native: *mut c_void, json: &str) -> Result<(), String> {
-    let cs = CString::new(json).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `cs`/`err` outlive the call.
-    let rc = unsafe {
-        roblox_preload_flag_overrides(
-            native,
-            cs.as_ptr(),
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or nativePreloadFlagOverrides is not exported".into());
+    }
+    with_rust_local_frame(8, |env| {
+        let activity = jnivm::new_opaque_object("android/app/Activity")?;
+        let json_ref = jnivm::new_string_ref(json)?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported instance (Ljava/lang/String;)V method.
+        let rc = unsafe {
+            roblox_jni_invoke_object_void(
+                native,
+                env,
+                activity,
+                json_ref,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
 /// `NativeGLInterface.nativeAppBridgeV2InitWithParams` — the real app-bridge
-/// entry. The launcher Activity targets `ActivityNativeMain`, whose chain runs
-/// through here rather than through AGDK's `MainGameActivity`.
+/// entry.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and InitParams refs.
 pub unsafe fn appbridge_init(
     native: *mut c_void,
     assets: &str,
     width: i32,
     height: i32,
 ) -> Result<(), String> {
-    let a = CString::new(assets).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `a` outlives the call.
-    let rc = unsafe {
-        roblox_appbridge_init(
-            native,
-            a.as_ptr(),
-            width,
-            height,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or the app-bridge native is not exported".into());
+    }
+    with_rust_local_frame(32, |env| {
+        let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+        let thread = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let params = crate::hooks::new_init_params(vm, &thread, assets, width, height)?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (InitParams)V method.
+        let rc = unsafe {
+            roblox_jni_invoke_object_void(
+                native,
+                env,
+                class,
+                params.raw() as usize as *mut c_void,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
 /// A `NativeGLInterface` native taking no arguments — `nativeAppBridgeStartLuaAppDM`.
@@ -161,35 +175,19 @@ pub unsafe fn appbridge_init(
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv` and class reference.
 pub unsafe fn appbridge_call_bare(native: *mut c_void) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: as above.
-    let rc =
-        unsafe { roblox_appbridge_call_bare(native, err.as_mut_ptr() as *mut c_char, err.len()) };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    call_bare_on(native, "com/roblox/engine/jni/NativeGLInterface")
 }
 
-/// `nativeAppBridgeV2StartAppWithParams` — the call that hands the engine
-/// its window. Everything before it is setup.
 /// `nativeAppBridgeV2UpdateSurfaceApp/GameWithPlatformParams`.
-///
-/// Two calls Sober makes and roblox-runtime did not — see `update_surface` in
-/// `crates/native-sys/native/init_params.cpp` for the measurement. `game` selects the
-/// three-argument form, which takes an Activity as well.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and object refs.
 pub unsafe fn appbridge_update_surface(
     native: *mut c_void,
     assets: &str,
@@ -197,25 +195,47 @@ pub unsafe fn appbridge_update_surface(
     height: i32,
     game: bool,
 ) -> Result<(), String> {
-    let a = CString::new(assets).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `a` outlives the call.
-    let rc = unsafe {
-        let f = if game {
-            roblox_appbridge_update_surface_game
+    if native.is_null() {
+        return Err("no JavaVM, or the UpdateSurface native is not exported".into());
+    }
+    with_rust_local_frame(32, |env| {
+        let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+        let thread = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let surface = jnivm::new_opaque_object("android/view/Surface")?;
+        let params = crate::hooks::new_platform_params(vm, &thread, assets, width, height)?;
+        let mut err = [0u8; 512];
+        let rc = if game {
+            let activity = jnivm::new_opaque_object("android/app/Activity")?;
+            // SAFETY: `native` is (Surface, PlatformParams, Activity)V.
+            unsafe {
+                roblox_jni_invoke_object_object_object_void(
+                    native,
+                    env,
+                    class,
+                    surface,
+                    params.raw() as usize as *mut c_void,
+                    activity,
+                    err.as_mut_ptr() as *mut c_char,
+                    err.len(),
+                )
+            }
         } else {
-            roblox_appbridge_update_surface_app
+            // SAFETY: `native` is (Surface, PlatformParams)V.
+            unsafe {
+                roblox_jni_invoke_object_object_void(
+                    native,
+                    env,
+                    class,
+                    surface,
+                    params.raw() as usize as *mut c_void,
+                    err.as_mut_ptr() as *mut c_char,
+                    err.len(),
+                )
+            }
         };
-        f(
-            native,
-            a.as_ptr(),
-            width,
-            height,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+        checked_native_call(rc, &err)
+    })
 }
 
 /// # Safety
@@ -223,58 +243,61 @@ pub unsafe fn appbridge_update_surface(
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and StartAppParams refs.
 pub unsafe fn appbridge_start_app(
     native: *mut c_void,
     assets: &str,
     width: i32,
     height: i32,
 ) -> Result<(), String> {
-    let a = CString::new(assets).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `a` outlives the call.
-    let rc = unsafe {
-        roblox_appbridge_start_app(
-            native,
-            a.as_ptr(),
-            width,
-            height,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or StartAppWithParams is not exported".into());
+    }
+    with_rust_local_frame(32, |env| {
+        let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+        let thread = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let surface_class = vm
+            .find_or_define_class("android/view/Surface")
+            .map_err(|error| error.to_string())?;
+        let surface = vm
+            .new_local_object(&thread, surface_class, jnivm::ObjectValue::Opaque)
+            .map_err(|error| error.to_string())?;
+        let params =
+            crate::hooks::new_start_app_params(vm, &thread, assets, width, height, surface)?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (StartAppParams)V method.
+        let rc = unsafe {
+            roblox_jni_invoke_object_void(
+                native,
+                env,
+                class,
+                params.raw() as usize as *mut c_void,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
-/// One of `JNIActivityLifecycleCallbacks`' natives. The engine stores
-/// per-Activity context — including the JNI environment it later reaches
-/// through — as these fire.
+/// One of `JNIActivityLifecycleCallbacks`' natives.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and string refs.
 pub unsafe fn activity_lifecycle(native: *mut c_void, activity: &str) -> Result<(), String> {
-    let a = CString::new(activity).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `a` outlives the call.
-    let rc = unsafe {
-        roblox_activity_lifecycle(
+    // SAFETY: caller guarantees the live static (Ljava/lang/String;)V export.
+    unsafe {
+        call_static_strings(
             native,
-            a.as_ptr(),
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
+            "com/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks",
+            &[activity],
         )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    }
 }
 
 /// A native taking nothing but the JNI pair — `nativeRetryInit`.
@@ -284,15 +307,26 @@ pub unsafe fn activity_lifecycle(native: *mut c_void, activity: &str) -> Result<
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv` and object reference.
 pub unsafe fn call_bare(native: *mut c_void) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: as above.
-    let rc = unsafe { roblox_call_bare(native, err.as_mut_ptr() as *mut c_char, err.len()) };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or the native is not exported".into());
+    }
+    with_rust_local_frame(8, |env| {
+        let receiver = jnivm::new_opaque_object("java/lang/Object")?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` takes (JNIEnv*, jobject).
+        let rc = unsafe {
+            roblox_jni_invoke_void0(
+                native,
+                env,
+                receiver,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
 /// # Safety
@@ -310,40 +344,35 @@ pub unsafe fn initialize(
     obb_path: &str,
     external_path: &str,
 ) -> Result<i64, String> {
-    let internal = CString::new(internal_path).map_err(|e| e.to_string())?;
-    let obb = CString::new(obb_path).map_err(|e| e.to_string())?;
-    let external = CString::new(external_path).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-
-    // SAFETY: `native` is libroblox's initializeNativeCode export; the paths
-    // outlive the call. The shim takes the JNI environment from the VM
-    // itself — Rust cannot name `jnivm::ENV` and must not pretend to.
-    let handle = unsafe {
-        roblox_game_activity_init(
-            native,
-            internal.as_ptr(),
-            obb.as_ptr(),
-            external.as_ptr(),
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-
-    if handle == 0 {
-        let end = err.iter().position(|&b| b == 0).unwrap_or(err.len());
-        let msg = String::from_utf8_lossy(&err[..end]).into_owned();
-        Err(if msg.is_empty() {
-            "initializeNativeCode returned a null handle".into()
-        } else {
-            msg
-        })
-    } else {
-        Ok(handle)
+    if native.is_null() {
+        return Err("no JavaVM or no initializeNativeCode".into());
     }
+    let activity = rust_game_activity_ref()?;
+    with_rust_local_frame(16, |env| {
+        let internal = jnivm::new_string_ref(internal_path)?;
+        let obb = jnivm::new_string_ref(obb_path)?;
+        let external = jnivm::new_string_ref(external_path)?;
+        let assets = jnivm::new_opaque_object("android/content/res/AssetManager")?;
+        let configuration = jnivm::new_configuration(0, 0)?;
+        // SAFETY: caller guarantees `native` is the live initializeNativeCode
+        // export and every reference belongs to the Rust VM's local frame.
+        unsafe {
+            initialize_with_vm_refs(
+                native,
+                env,
+                activity,
+                internal,
+                obb,
+                external,
+                assets,
+                configuration,
+            )
+        }
+    })
 }
 
 /// Call GameActivity initialization with all Java references allocated by the
-/// experimental Rust VM.
+/// Rust VM.
 ///
 /// # Safety
 /// `native` must be the mapped `initializeNativeCode` export, and each handle
@@ -359,11 +388,24 @@ pub unsafe fn initialize_with_vm_refs(
     assets: *mut c_void,
     configuration: *mut c_void,
 ) -> Result<i64, String> {
+    if native.is_null()
+        || env.is_null()
+        || activity.is_null()
+        || internal.is_null()
+        || obb.is_null()
+        || external.is_null()
+        || assets.is_null()
+        || configuration.is_null()
+    {
+        return Err("Rust JNI GameActivity initialization received a null VM reference".into());
+    }
+    let mut handle = 0i64;
     let mut err = vec![0u8; 512];
     // SAFETY: the caller guarantees that the JNI environment, objects and
-    // mapped native all remain valid for this synchronous call.
-    let handle = unsafe {
-        roblox_game_activity_init_with_rust_refs(
+    // mapped native all remain valid for this synchronous call; the C++
+    // trampoline catches native exceptions.
+    let rc = unsafe {
+        roblox_jni_invoke_init(
             native,
             env,
             activity,
@@ -372,10 +414,14 @@ pub unsafe fn initialize_with_vm_refs(
             external,
             assets,
             configuration,
+            &mut handle,
             err.as_mut_ptr() as *mut c_char,
             err.len(),
         )
     };
+    if rc != 0 {
+        return Err(take_err(err));
+    }
     if handle == 0 {
         let error = take_err(err);
         Err(if error.is_empty() {
@@ -389,7 +435,7 @@ pub unsafe fn initialize_with_vm_refs(
 }
 
 unsafe extern "C" {
-    fn roblox_game_activity_init_with_rust_refs(
+    fn roblox_jni_invoke_init(
         native: *mut c_void,
         env: *mut c_void,
         activity: *mut c_void,
@@ -398,56 +444,8 @@ unsafe extern "C" {
         external: *mut c_void,
         assets: *mut c_void,
         configuration: *mut c_void,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> i64;
-    fn roblox_game_activity_touch(
-        handle: i64,
-        action: c_int,
-        x: f32,
-        y: f32,
-        button_state: c_int,
-        action_button: c_int,
-        event_time_ms: i64,
-        down_time_ms: i64,
-        consumed: *mut c_int,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_game_activity_touch_multi(
-        handle: i64,
-        action: c_int,
-        contacts: *const TouchContact,
-        count: c_int,
-        event_time_ms: i64,
-        down_time_ms: i64,
-        consumed: *mut c_int,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_game_activity_scroll(
-        handle: i64,
-        x: f32,
-        y: f32,
-        hscroll: f32,
-        vscroll: f32,
-        event_time_ms: i64,
-        consumed: *mut c_int,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_game_activity_key(
-        handle: i64,
-        down: c_int,
-        key_code: c_int,
-        scan_code: c_int,
-        meta_state: c_int,
-        repeat_count: c_int,
-        unicode_char: c_int,
-        event_time_ms: i64,
-        down_time_ms: i64,
-        consumed: *mut c_int,
-        err: *mut c_char,
-        err_len: usize,
+        result: *mut i64,
+        error: *mut c_char,
+        error_len: usize,
     ) -> c_int;
 }

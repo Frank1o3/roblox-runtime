@@ -1,3 +1,74 @@
+const SOURCE_MOUSE: i32 = 0x0000_2002;
+const SOURCE_TOUCHSCREEN: i32 = 0x0000_1002;
+const SOURCE_KEYBOARD: i32 = 0x0000_0101;
+const TOOL_TYPE_FINGER: i32 = 1;
+const TOOL_TYPE_MOUSE: i32 = 3;
+
+fn deliver_motion(
+    handle: i64,
+    event: crate::hooks::MotionEventData,
+) -> Result<Option<bool>, String> {
+    if handle == 0 {
+        return Err("no JavaVM, or no native handle".into());
+    }
+    let Some(native) = jnivm::registered_native(
+        "com/google/androidgamesdk/GameActivity",
+        "onTouchEventNative",
+    ) else {
+        return Ok(None);
+    };
+    let activity = rust_game_activity_ref()?;
+    with_rust_local_frame(8, |env| {
+        let event_ref = jnivm::new_opaque_object("android/view/MotionEvent")?;
+        let event_id = jnivm::ObjectId::from_raw(event_ref as usize as u64);
+        let pointer_count = event.pointers.len() as i32;
+        let device_id = event.device_id;
+        let source = event.source;
+        let action = event.action;
+        let event_time = event.event_time;
+        let down_time = event.down_time;
+        let flags = event.flags;
+        let meta_state = event.meta_state;
+        let action_button = event.action_button;
+        let button_state = event.button_state;
+        crate::hooks::insert_motion_event(event_id, event);
+        let mut consumed = 0u8;
+        let mut error = [0u8; 512];
+        // SAFETY: native is the registered GameActivity onTouchEventNative
+        // callback; env, activity, and event_ref belong to this Rust VM.
+        let rc = unsafe {
+            roblox_jni_invoke_touch(
+                native,
+                env,
+                activity,
+                handle,
+                event_ref,
+                pointer_count,
+                0,
+                device_id,
+                source,
+                action,
+                event_time,
+                down_time,
+                flags,
+                meta_state,
+                action_button,
+                button_state,
+                0,
+                0,
+                1.0,
+                1.0,
+                &mut consumed,
+                error.as_mut_ptr() as *mut c_char,
+                error.len(),
+            )
+        };
+        crate::hooks::remove_motion_event(event_id);
+        checked_native_call(rc, &error)?;
+        Ok(Some(consumed != 0))
+    })
+}
+
 /// Deliver a synthesised mouse pointer event through `onTouchEventNative`.
 ///
 /// `action` is an Android `MotionEvent.ACTION_*` constant. Returns
@@ -17,39 +88,31 @@ pub fn touch(
     event_time_ms: i64,
     down_time_ms: i64,
 ) -> Result<Option<bool>, String> {
-    let mut err = [0u8; 512];
-    let mut consumed: c_int = 0;
-    // SAFETY: `handle` came from `initialize`; `err`/`consumed` are live.
-    let rc = unsafe {
-        roblox_game_activity_touch(
-            handle,
+    deliver_motion(
+        handle,
+        crate::hooks::MotionEventData {
+            device_id: 1,
+            source: SOURCE_MOUSE,
             action,
-            x,
-            y,
-            button_state,
+            event_time: event_time_ms,
+            down_time: down_time_ms,
+            flags: 0,
+            meta_state: 0,
             action_button,
-            event_time_ms,
-            down_time_ms,
-            &mut consumed,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    match rc {
-        0 => Ok(Some(consumed != 0)),
-        -2 => Ok(None),
-        _ => Err(take_err_buf(&err)),
-    }
+            button_state,
+            tool_type: TOOL_TYPE_MOUSE,
+            vscroll: 0.0,
+            hscroll: 0.0,
+            pointers: vec![crate::hooks::MotionPointer { id: 0, x, y }],
+        },
+    )
 }
 
-/// One finger on the glass, as the C side receives it.
+/// One finger on the glass.
 ///
-/// Mirrors `RobloxRuntimeTouchContact` in `crates/native-sys/native/game_activity.cpp`; the two
-/// definitions are the same three words in the same order and have to stay
-/// that way. `id` is Android's stable *pointer id*, not the position of
-/// this contact in the slice — the slice's order is the pointer *index*,
-/// and the two stop agreeing the moment a finger that is not the last one
-/// lifts.
+/// `id` is Android's stable *pointer id*, not the position of this contact in
+/// the slice — the slice's order is the pointer *index*, and the two stop
+/// agreeing the moment a finger that is not the last one lifts.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TouchContact {
@@ -76,29 +139,32 @@ pub fn touch_multi(
     if contacts.is_empty() {
         return Err("a touch event with no contacts".into());
     }
-    let mut err = [0u8; 512];
-    let mut consumed: c_int = 0;
-    // SAFETY: `handle` came from `initialize`; `contacts` is a live slice
-    // borrowed for the duration of the call and the C side neither keeps
-    // nor frees it; `err`/`consumed` are live.
-    let rc = unsafe {
-        roblox_game_activity_touch_multi(
-            handle,
+    let pointers = contacts
+        .iter()
+        .map(|contact| crate::hooks::MotionPointer {
+            id: contact.id,
+            x: contact.x,
+            y: contact.y,
+        })
+        .collect();
+    deliver_motion(
+        handle,
+        crate::hooks::MotionEventData {
+            device_id: 1,
+            source: SOURCE_TOUCHSCREEN,
             action,
-            contacts.as_ptr(),
-            contacts.len() as c_int,
-            event_time_ms,
-            down_time_ms,
-            &mut consumed,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    match rc {
-        0 => Ok(Some(consumed != 0)),
-        -2 => Ok(None),
-        _ => Err(take_err_buf(&err)),
-    }
+            event_time: event_time_ms,
+            down_time: down_time_ms,
+            flags: 0,
+            meta_state: 0,
+            action_button: 0,
+            button_state: 0,
+            tool_type: TOOL_TYPE_FINGER,
+            vscroll: 0.0,
+            hscroll: 0.0,
+            pointers,
+        },
+    )
 }
 
 /// Deliver a wheel movement through `onTouchEventNative` as ACTION_SCROLL.
@@ -114,27 +180,25 @@ pub fn scroll(
     vscroll: f32,
     event_time_ms: i64,
 ) -> Result<Option<bool>, String> {
-    let mut err = [0u8; 512];
-    let mut consumed: c_int = 0;
-    // SAFETY: `handle` came from `initialize`; `err`/`consumed` are live.
-    let rc = unsafe {
-        roblox_game_activity_scroll(
-            handle,
-            x,
-            y,
-            hscroll,
+    deliver_motion(
+        handle,
+        crate::hooks::MotionEventData {
+            device_id: 1,
+            source: SOURCE_MOUSE,
+            // AMOTION_EVENT_ACTION_SCROLL.
+            action: 8,
+            event_time: event_time_ms,
+            down_time: event_time_ms,
+            flags: 0,
+            meta_state: 0,
+            action_button: 0,
+            button_state: 0,
+            tool_type: TOOL_TYPE_MOUSE,
             vscroll,
-            event_time_ms,
-            &mut consumed,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    match rc {
-        0 => Ok(Some(consumed != 0)),
-        -2 => Ok(None),
-        _ => Err(take_err_buf(&err)),
-    }
+            hscroll,
+            pointers: vec![crate::hooks::MotionPointer { id: 0, x, y }],
+        },
+    )
 }
 
 /// Deliver a synthesised key event through `onKeyDownNative`/`onKeyUpNative`.
@@ -152,226 +216,74 @@ pub fn key(
     event_time_ms: i64,
     down_time_ms: i64,
 ) -> Result<Option<bool>, String> {
-    let mut err = [0u8; 512];
-    let mut consumed: c_int = 0;
-    // SAFETY: as above.
-    let rc = unsafe {
-        roblox_game_activity_key(
-            handle,
-            down as c_int,
-            key_code,
-            scan_code,
-            meta_state,
-            repeat_count,
-            unicode_char,
-            event_time_ms,
-            down_time_ms,
-            &mut consumed,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    match rc {
-        0 => Ok(Some(consumed != 0)),
-        -2 => Ok(None),
-        _ => Err(take_err_buf(&err)),
+    if handle == 0 {
+        return Err("no JavaVM, or no native handle".into());
     }
+    let name = if down {
+        "onKeyDownNative"
+    } else {
+        "onKeyUpNative"
+    };
+    let Some(native) = jnivm::registered_native("com/google/androidgamesdk/GameActivity", name)
+    else {
+        return Ok(None);
+    };
+    let activity = rust_game_activity_ref()?;
+    with_rust_local_frame(8, |env| {
+        let event_ref = jnivm::new_opaque_object("android/view/KeyEvent")?;
+        let event_id = jnivm::ObjectId::from_raw(event_ref as usize as u64);
+        crate::hooks::insert_key_event(
+            event_id,
+            crate::hooks::KeyEventData {
+                device_id: 1,
+                source: SOURCE_KEYBOARD,
+                action: if down { 0 } else { 1 },
+                event_time: event_time_ms,
+                down_time: down_time_ms,
+                flags: 0,
+                meta_state,
+                modifiers: meta_state,
+                repeat_count,
+                key_code,
+                scan_code,
+                unicode_char,
+            },
+        );
+        let mut consumed = 0u8;
+        let mut error = [0u8; 512];
+        // SAFETY: native is the registered GameActivity key callback; env,
+        // activity, and event_ref belong to this Rust VM.
+        let rc = unsafe {
+            roblox_jni_invoke_key_event(
+                native,
+                env,
+                activity,
+                handle,
+                event_ref,
+                &mut consumed,
+                error.as_mut_ptr() as *mut c_char,
+                error.len(),
+            )
+        };
+        crate::hooks::remove_key_event(event_id);
+        checked_native_call(rc, &error)?;
+        Ok(Some(consumed != 0))
+    })
 }
 
 unsafe extern "C" {
-    fn roblox_game_activity_lifecycle(
-        handle: i64,
-        native_name: *const c_char,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_game_activity_text_input(
-        handle: i64,
-        text: *const c_char,
-        sel_start: c_int,
-        sel_end: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_key_event(
-        f: *mut c_void,
-        down: c_int,
-        scan_code: c_int,
-        key_code: c_int,
-        is_repeat: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_game_activity_surface_resized(
-        handle: i64,
-        format: c_int,
-        width: c_int,
-        height: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_update_keyboard_size(
-        f: *mut c_void,
-        visible: c_int,
-        x: c_int,
-        y: c_int,
-        w: c_int,
-        h: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_sync_textbox(
-        f: *mut c_void,
-        text: *const c_char,
-        cursor: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_pass_text(
-        f: *mut c_void,
-        which: i64,
-        text: *const c_char,
-        flag: c_int,
-        cursor: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_mouse_move(
-        f: *mut c_void,
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_mouse_button(
-        f: *mut c_void,
-        x: f32,
-        y: f32,
-        down: c_int,
-        button: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_mouse_wheel(
-        f: *mut c_void,
-        x: f32,
-        y: f32,
-        delta: f32,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_pass_input(
-        f: *mut c_void,
-        pointer_id: c_int,
-        x: f32,
-        y: f32,
-        action: c_int,
-        width: c_int,
-        height: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_set_touchscreen_present(present: c_int);
-    fn roblox_input_gamepad_connect(
-        f: *mut c_void,
-        id: c_int,
-        gamepad_type: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_gamepad_disconnect(
-        f: *mut c_void,
-        id: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_gamepad_button(
-        f: *mut c_void,
-        id: c_int,
-        key_code: c_int,
-        action: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_gamepad_axis(
-        f: *mut c_void,
-        id: c_int,
-        axis: c_int,
-        x: f32,
-        y: f32,
-        z: f32,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_gamepad_supported_key(
-        f: *mut c_void,
-        id: c_int,
-        key_code: c_int,
-        supported: c_int,
-        gamepad_type: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_input_gamepad_supported_motion(
-        f: *mut c_void,
-        id: c_int,
-        axis: c_int,
-        source: c_int,
-        supported: c_int,
-        gamepad_type: c_int,
-        err: *mut c_char,
-        n: usize,
-    ) -> c_int;
-    fn roblox_textbox_handle() -> i64;
-    fn roblox_textbox_generation() -> c_int;
-    fn roblox_textbox_property_generation() -> c_int;
-    fn roblox_textbox_text(buf: *mut c_char, n: c_int) -> c_int;
     fn roblox_registered_natives(class_name: *const c_char, out: *mut c_char, n: usize) -> c_int;
-    fn roblox_textbox_info(out: *mut RawTextBoxInfo) -> c_int;
-    fn roblox_textbox_info_now(
-        f: *mut c_void,
-        out: *mut RawTextBoxInfo,
-        err: *mut c_char,
-        n: usize,
+    fn roblox_jni_invoke_object0(
+        function: *mut c_void,
+        env: *mut c_void,
+        receiver: *mut c_void,
+        result: *mut *mut c_void,
+        error: *mut c_char,
+        error_len: usize,
     ) -> c_int;
-    fn roblox_experiences_started() -> u32;
-    fn roblox_games_loaded() -> u32;
-    fn roblox_last_place() -> i64;
-    fn roblox_note_game_loaded(place_id: i64);
-    fn roblox_game_activity_window_focus(
-        handle: i64,
-        focused: c_int,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_init_storage_manager(
-        native: *mut c_void,
-        a: *const c_char,
-        b: *const c_char,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> i32;
-    fn roblox_game_activity_surface_redraw_needed(
-        handle: i64,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_game_activity_set_input_connection(
-        handle: i64,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
-    fn roblox_ime_state_generation() -> u32;
-    fn roblox_ime_soft_keyboard_active() -> c_int;
-    fn roblox_ime_state_text(buf: *mut c_char, n: c_int) -> c_int;
-    fn roblox_ime_state_selection(start: *mut c_int, end: *mut c_int);
 }
 
 /// Record the game's NativeHelper callback in the runtime's shared join state.
 pub fn note_game_loaded(place_id: i64) {
-    // SAFETY: the runtime provides this atomic counter callback for the
-    // process lifetime, alongside `roblox_games_loaded` above.
-    unsafe { roblox_note_game_loaded(place_id) }
+    crate::hooks::note_game_loaded(place_id);
 }

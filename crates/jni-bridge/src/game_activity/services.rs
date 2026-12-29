@@ -4,23 +4,10 @@
 /// `Home` and so on. It is not personal data; the notification that is
 /// (`DID_LOG_IN`) goes to a different sink and is elided there.
 pub fn app_ready_set_sink(on_ready: Option<extern "C" fn(*const c_char)>) {
-    // SAFETY: the far side stores the pointer in an atomic and calls it
-    // from the engine's thread; a null clears it.
-    unsafe { roblox_app_ready_set_sink(on_ready) }
+    crate::hooks::app_ready_set_sink(on_ready);
 }
 
 /// Hand the framework layer the identity its Java mirrors answer from.
-///
-/// `NativeUserJavaInterface` and `StartAppParams` both report who is signed
-/// in, and both used to report nobody. They live in `crates/native-sys/native/`, not in
-/// `libroblox.so`, so this call takes no engine symbol and has no ordering
-/// constraint against the engine — only against
-/// `nativeAppBridgeV2StartAppWithParams`, which copies four of these fields
-/// into the app-start parameters once and never asks again.
-///
-/// A username identifies a person. It crosses this boundary as bytes and is
-/// never printed on either side; see `crate::identity` in `roblox-runtime`
-/// for the rest of that reasoning.
 pub fn identity_publish(
     user_id: i64,
     username: &str,
@@ -29,44 +16,27 @@ pub fn identity_publish(
     is_under13: bool,
     has_subscription: bool,
 ) {
-    // A name carrying an interior nul is not something the engine produces,
-    // and truncating one would publish a different account than the one that
-    // signed in. Refused whole instead.
-    let (Ok(user), Ok(display)) = (CString::new(username), CString::new(display_name)) else {
-        return;
-    };
-    // SAFETY: both pointers are valid for the duration of the call, and the
-    // C side copies out of them before returning.
-    unsafe {
-        roblox_identity_publish(
-            user_id,
-            user.as_ptr(),
-            display.as_ptr(),
-            membership_type,
-            is_under13 as c_int,
-            has_subscription as c_int,
-        )
-    }
+    crate::hooks::identity_publish(
+        user_id,
+        username.to_owned(),
+        display_name.to_owned(),
+        membership_type as i32,
+        is_under13,
+        has_subscription,
+    );
 }
 
 /// Put the mirrors back to reporting nobody, on a logout.
 pub fn identity_clear() {
-    // SAFETY: no arguments, and the C side takes its own lock.
-    unsafe { roblox_identity_clear() }
+    crate::hooks::identity_clear();
 }
 
 /// Install the sinks the DataModel notification handler reports through.
-///
-/// `on_login` receives a `DID_LOG_IN` payload; `on_logout` is called with
-/// nothing on a `DID_LOG_OUT`. Both are plain `extern "C"` functions with
-/// static lifetime, which is why the C side can hold them for the life of
-/// the process.
 pub fn identity_set_sinks(
     on_login: unsafe extern "C" fn(*const c_char),
     on_logout: extern "C" fn(),
 ) {
-    // SAFETY: both are static function pointers with C ABI.
-    unsafe { roblox_identity_set_sinks(Some(on_login), Some(on_logout)) }
+    crate::hooks::identity_set_sinks(Some(on_login), Some(on_logout));
 }
 
 /// A cookie jar on its way between the engine and the profile directory.
@@ -127,64 +97,78 @@ pub unsafe fn cookies_register_handler(
     native: *mut c_void,
     sink: unsafe extern "C" fn(*const c_char),
 ) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `sink` is a plain
-    // `extern "C"` fn with static lifetime, and `err` outlives the call.
-    let rc = unsafe {
-        roblox_cookies_set_host_sink(Some(sink));
-        roblox_cookies_register_handler(native, err.as_mut_ptr() as *mut c_char, err.len())
+    static COOKIE_HANDLER: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    if native.is_null() {
+        return Err("no JavaVM, or updateOnSetCookieHandler is not exported".into());
+    }
+    crate::hooks::set_cookie_host_sink(Some(sink));
+    let handler = jnivm::new_global_opaque_object(
+        "com/roblox/universalapp/cookie/JNICookieProtocol$OnSetCookieHandler",
+    )?;
+    let previous = {
+        let mut slot = COOKIE_HANDLER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.replace(handler as usize)
     };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    let result = with_rust_local_frame(8, |env| {
+        let class = jnivm::class_ref("com/roblox/universalapp/cookie/JNICookieProtocol")?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static updateOnSetCookieHandler JNI
+        // method; `handler` is parked globally so synchronous callbacks stay valid.
+        let rc = unsafe {
+            roblox_jni_invoke_object_void(
+                native,
+                env,
+                class,
+                handler,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    });
+    if result.is_err() {
+        let mut slot = COOKIE_HANDLER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *slot == Some(handler as usize) {
+            *slot = previous;
+        }
+        if let Some(vm) = jnivm::process_vm() {
+            let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(handler as usize as u64));
+        }
+    } else if let Some(old) = previous {
+        if let Some(vm) = jnivm::process_vm() {
+            let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(old as u64));
+        }
+    }
+    result
 }
 
 /// `NativeSettingsInterface.nativeGetCookiesForDomain(String) -> String`.
 ///
-/// The buffer is large because the alternative is worse. A jar that does
-/// not fit is reported as an error naming its size rather than truncated:
-/// half a cookie still parses as a cookie, and the engine would accept it
-/// on the next launch and fail authentication for a reason with no visible
-/// relationship to a buffer.
+/// The returned `Jar` holds the full Java string without fixed-buffer truncation
+/// and refuses to display its contents in `Debug`.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and string references.
 pub unsafe fn cookies_for_domain(
     native: *mut c_void,
     class_name: &str,
     domain: &str,
 ) -> Result<Jar, String> {
-    let cls = CString::new(class_name).map_err(|e| e.to_string())?;
-    let dom = CString::new(domain).map_err(|e| e.to_string())?;
-    let mut out = vec![0u8; 256 * 1024];
-    let mut needed: usize = 0;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; every buffer outlives
-    // the call, and the C side nul-terminates within `out_len`.
-    let rc = unsafe {
-        roblox_cookies_get_for_domain(
-            native,
-            cls.as_ptr(),
-            dom.as_ptr(),
-            out.as_mut_ptr() as *mut c_char,
-            out.len(),
-            &mut needed as *mut usize,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc != 0 {
-        return Err(take_err(err));
+    if native.is_null() {
+        return Err("no JavaVM, or the cookie native is not exported".into());
     }
-    out.truncate(needed);
-    String::from_utf8(out)
-        .map(Jar)
-        .map_err(|_| "the engine's cookie jar was not UTF-8".to_string())
+    // SAFETY: caller guarantees the live static (Ljava/lang/String;)Ljava/lang/String; export.
+    unsafe { call_static_string_ret_string(native, class_name, domain) }.map(Jar)
 }
 
 /// A static native taking `(boolean, String)` — `setTaskSchedulerBackgroundMode`.
@@ -204,21 +188,27 @@ pub unsafe fn call_static_bool_string(
     flag: bool,
     text: &str,
 ) -> Result<(), String> {
-    let cls = CString::new(class_name).map_err(|e| e.to_string())?;
-    let t = CString::new(text).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; every buffer outlives the call.
-    let rc = unsafe {
-        roblox_call_static_bool_string(
-            native,
-            cls.as_ptr(),
-            if flag { 1 } else { 0 },
-            t.as_ptr(),
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or the native is not exported".into());
+    }
+    with_rust_local_frame(8, |env| {
+        let class = jnivm::class_ref(class_name)?;
+        let text_ref = jnivm::new_string_ref(text)?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (ZLjava/lang/String;)V method.
+        let rc = unsafe {
+            roblox_jni_invoke_bool_string_void(
+                native,
+                env,
+                class,
+                u8::from(flag),
+                text_ref,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
 /// `NativeSettingsInterface.nativeSetDeviceInfo(DeviceParams)`.
@@ -228,23 +218,30 @@ pub unsafe fn call_static_bool_string(
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and DeviceParams refs.
 pub unsafe fn set_device_info(native: *mut c_void, width: i32, height: i32) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `err` outlives the call.
-    let rc = unsafe {
-        roblox_set_device_info(
-            native,
-            width,
-            height,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or nativeSetDeviceInfo is not exported".into());
+    }
+    with_rust_local_frame(32, |env| {
+        let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+        let thread = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeSettingsInterface")?;
+        let device = crate::hooks::new_device_params(vm, &thread, width, height)?;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (DeviceParams)V method.
+        let rc = unsafe {
+            roblox_jni_invoke_object_void(
+                native,
+                env,
+                class,
+                device.raw() as usize as *mut c_void,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
 /// `FlagJniInterface.nativeInitializeNativeFlags` — what `bootstrapTheApp`
@@ -255,131 +252,152 @@ pub unsafe fn set_device_info(native: *mut c_void, width: i32, height: i32) -> R
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and String[] refs.
 pub unsafe fn init_flags(native: *mut c_void, settings_json: &str) -> Result<(), String> {
-    let json = CString::new(settings_json).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; both buffers outlive the call.
-    let rc = unsafe {
-        roblox_init_flags(
-            native,
-            json.as_ptr(),
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("nativeInitializeNativeFlags is not exported".into());
+    }
+    let names: Vec<String> = settings_json
+        .split('\n')
+        .map(|line| line.trim_end_matches(['\r', ' ']).to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    with_rust_local_frame(8, |env| {
+        let class = jnivm::class_ref("com/roblox/client/flags/FlagJniInterface")?;
+        let array = jnivm::new_string_array_ref(&names)?;
+        let mut result = std::ptr::null_mut();
+        let mut err = [0u8; 512];
+        eprintln!(
+            "[jnivm] calling nativeInitializeNativeFlags with {} flag names",
+            names.len()
+        );
+        // SAFETY: `native` is the exported static ([Ljava/lang/String;)L...; method.
+        let rc = unsafe {
+            roblox_jni_invoke_object_ret_object(
+                native,
+                env,
+                class,
+                array,
+                &mut result,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        eprintln!("[jnivm] nativeInitializeNativeFlags returned");
+        checked_native_call(rc, &err)
+    })
 }
 
-/// `NativeGLInterface.readLocalFlags()` — the offline counterpart to the
-/// network `ClientSettings` fetch. Not on the `ActivityNativeMain` chain
-/// roblox-runtime drives (its only dex caller is a different startup path), so
-/// nothing else here calls it unless a caller in `load.rs` does.
+/// `NativeGLInterface.readLocalFlags()`.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv` and class reference.
 pub unsafe fn read_local_flags(native: *mut c_void) -> Result<(), String> {
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; `err` is a live buffer.
-    let rc = unsafe { roblox_read_local_flags(native, err.as_mut_ptr() as *mut c_char, err.len()) };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or readLocalFlags is not exported".into());
+    }
+    with_rust_local_frame(8, |env| {
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let mut result = std::ptr::null_mut();
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static ()L...; method.
+        let rc = unsafe {
+            roblox_jni_invoke_object0(
+                native,
+                env,
+                class,
+                &mut result,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)
+    })
 }
 
-/// A no-argument native on a named class. `nativeAppBridgeAppStart` is on
-/// `NativeAppBridgeInterface`, not `NativeGLInterface`.
+/// A no-argument native on a named class.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv` and class reference.
 pub unsafe fn call_bare_on(native: *mut c_void, class_name: &str) -> Result<(), String> {
-    let cls = CString::new(class_name).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    // SAFETY: `native` is the exported JNI native; buffers outlive the call.
+    if native.is_null() {
+        return Err("no JavaVM, or the native is not exported".into());
+    }
+    let (env, class) = native_interface(class_name)?;
+    let mut err = [0u8; 512];
+    // SAFETY: `native` is the exported static ()V method.
     let rc = unsafe {
-        roblox_appbridge_call_bare_cls(
+        roblox_jni_invoke_void0(
             native,
-            cls.as_ptr(),
+            env,
+            class,
             err.as_mut_ptr() as *mut c_char,
             err.len(),
         )
     };
-    if rc == 0 { Ok(()) } else { Err(take_err(err)) }
+    checked_native_call(rc, &err)
 }
 
-/// `NativeGLInterface.nativeInitClientSettings(String, String, String)I` —
-/// what the real app calls after fetching client settings itself. roblox-runtime
-/// *is* the host app in this architecture, so this is the legitimate
-/// interface, not a workaround. Returns the engine's own `int` result
-/// code, which is a better signal than anything printed to the log.
+/// `NativeGLInterface.nativeInitClientSettings(String, String, String)I`.
 ///
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, and string refs.
 pub unsafe fn init_client_settings(
     native: *mut c_void,
     a: &str,
     b: &str,
     c: &str,
 ) -> Result<i32, String> {
-    let ca = CString::new(a).map_err(|e| e.to_string())?;
-    let cb = CString::new(b).map_err(|e| e.to_string())?;
-    let cc = CString::new(c).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    let mut out: c_int = 0;
-    // SAFETY: `native` is the exported JNI native; all buffers outlive the call.
-    let rc = unsafe {
-        roblox_init_client_settings(
-            native,
-            ca.as_ptr(),
-            cb.as_ptr(),
-            cc.as_ptr(),
-            &mut out as *mut c_int,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(out) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err("no JavaVM, or nativeInitClientSettings is not exported".into());
+    }
+    with_rust_local_frame(16, |env| {
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let sa = jnivm::new_string_ref(a)?;
+        let sb = jnivm::new_string_ref(b)?;
+        let sc = jnivm::new_string_ref(c)?;
+        let mut out = 0i32;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static (String, String, String)I method.
+        let rc = unsafe {
+            roblox_jni_invoke_three_strings_ret_int(
+                native,
+                env,
+                class,
+                sa,
+                sb,
+                sc,
+                &mut out,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)?;
+        Ok(out)
+    })
 }
 
-/// `NativeGLInterface.nativeInitClientSettingsCachedCompressed(...)I` —
-/// hand the engine back the compressed flag cache it wrote itself.
+/// `NativeGLInterface.nativeInitClientSettingsCachedCompressed(...)I`.
 ///
-/// roblox-runtime has only ever used the plain three-string form, so every launch
-/// has looked cold to the engine even with `flag_cache.dat` on disk beside
-/// it. Returns the engine's own `int`, on the same reasoning as
-/// [`init_client_settings`]: the result code is a better signal than the log.
-#[allow(clippy::too_many_arguments)]
 /// # Safety
 ///
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv`, class, byte array, and string refs.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn init_client_settings_cached_compressed(
     native: *mut c_void,
     data: &[u8],
@@ -389,27 +407,46 @@ pub unsafe fn init_client_settings_cached_compressed(
     when: i64,
     flag: bool,
 ) -> Result<i32, String> {
-    let ca = CString::new(a).map_err(|e| e.to_string())?;
-    let cb = CString::new(b).map_err(|e| e.to_string())?;
-    let cc = CString::new(c).map_err(|e| e.to_string())?;
-    let mut err = vec![0u8; 512];
-    let mut out: c_int = 0;
-    // SAFETY: `native` is the exported JNI native; every buffer outlives the
-    // call, and `data` is copied into a Java array on the other side.
-    let rc = unsafe {
-        roblox_init_client_settings_cached_compressed(
-            native,
-            data.as_ptr(),
-            data.len(),
-            ca.as_ptr(),
-            cb.as_ptr(),
-            cc.as_ptr(),
-            when,
-            c_int::from(flag),
-            &mut out as *mut c_int,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 { Ok(out) } else { Err(take_err(err)) }
+    if native.is_null() {
+        return Err(
+            "no JavaVM, or nativeInitClientSettingsCachedCompressed is not exported".into(),
+        );
+    }
+    with_rust_local_frame(16, |env| {
+        let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+        let thread = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let bytes = vm
+            .new_primitive_array::<i8>(&thread, data.len())
+            .map_err(|error| error.to_string())?;
+        if !data.is_empty() {
+            let signed: Vec<i8> = data.iter().map(|byte| *byte as i8).collect();
+            vm.set_primitive_array_region(&thread, bytes, 0, &signed)
+                .map_err(|error| error.to_string())?;
+        }
+        let sa = jnivm::new_string_ref(a)?;
+        let sb = jnivm::new_string_ref(b)?;
+        let sc = jnivm::new_string_ref(c)?;
+        let mut out = 0i32;
+        let mut err = [0u8; 512];
+        // SAFETY: `native` is the exported static ([B, String, String, String, J, Z)I method.
+        let rc = unsafe {
+            roblox_jni_invoke_cached_settings(
+                native,
+                env,
+                class,
+                bytes.raw() as usize as *mut c_void,
+                sa,
+                sb,
+                sc,
+                when,
+                u8::from(flag),
+                &mut out,
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        checked_native_call(rc, &err)?;
+        Ok(out)
+    })
 }

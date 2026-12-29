@@ -10,6 +10,8 @@ fn attached_thread_env(vm: &Vm) -> ThreadEnv {
     vm.get_env().unwrap_or_else(|| vm.attach_current_thread())
 }
 
+include!("hooks/runtime_state.rs");
+include!("hooks/init_params.rs");
 include!("hooks/builtins.rs");
 include!("hooks/flags.rs");
 include!("hooks/platform.rs");
@@ -49,5 +51,108 @@ mod tests {
             )
             .unwrap();
         assert!(vm.method_info(current).unwrap().4);
+    }
+
+    #[test]
+    fn motion_and_key_event_hooks_serve_rust_owned_event_data() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+        register(&vm).unwrap();
+
+        let motion_class = vm.find_class("android/view/MotionEvent").unwrap();
+        let motion = vm
+            .new_local_object(&env, motion_class, ObjectValue::Opaque)
+            .unwrap();
+        insert_motion_event(
+            motion,
+            MotionEventData {
+                device_id: 1,
+                source: 0x0000_1002,
+                action: 5,
+                event_time: 100,
+                down_time: 50,
+                flags: 0,
+                meta_state: 0,
+                action_button: 0,
+                button_state: 0,
+                tool_type: 1,
+                vscroll: -1.5,
+                hscroll: 2.0,
+                pointers: vec![
+                    MotionPointer {
+                        id: 4,
+                        x: 10.0,
+                        y: 20.0,
+                    },
+                    MotionPointer {
+                        id: 9,
+                        x: 30.0,
+                        y: 40.0,
+                    },
+                ],
+            },
+        );
+        assert_eq!(motion_get_source(&vm, Some(motion), &[]), JniValue::Int(0x0000_1002));
+        assert_eq!(motion_get_pointer_count(&vm, Some(motion), &[]), JniValue::Int(2));
+        assert_eq!(
+            motion_get_pointer_id(&vm, Some(motion), &[JniValue::Int(1)]),
+            JniValue::Int(9)
+        );
+        assert_eq!(
+            motion_get_pointer_id(&vm, Some(motion), &[JniValue::Int(99)]),
+            JniValue::Int(4)
+        );
+        assert_eq!(
+            motion_get_axis_value(&vm, Some(motion), &[JniValue::Int(1), JniValue::Int(1)]),
+            JniValue::Float(40.0)
+        );
+        assert_eq!(
+            motion_get_axis_value(&vm, Some(motion), &[JniValue::Int(9), JniValue::Int(0)]),
+            JniValue::Float(-1.5)
+        );
+        assert_eq!(
+            motion_get_axis_value(&vm, Some(motion), &[JniValue::Int(10), JniValue::Int(0)]),
+            JniValue::Float(2.0)
+        );
+        remove_motion_event(motion);
+        assert_eq!(motion_get_pointer_count(&vm, Some(motion), &[]), JniValue::Int(0));
+
+        let key_class = vm.find_class("android/view/KeyEvent").unwrap();
+        let key = vm
+            .new_local_object(&env, key_class, ObjectValue::Opaque)
+            .unwrap();
+        insert_key_event(
+            key,
+            KeyEventData {
+                device_id: 1,
+                source: 0x0000_0101,
+                action: 0,
+                event_time: 200,
+                down_time: 180,
+                flags: 0,
+                meta_state: 1,
+                modifiers: 1,
+                repeat_count: 2,
+                key_code: 29,
+                scan_code: 30,
+                unicode_char: 'a' as i32,
+            },
+        );
+        assert_eq!(key_get_source(&vm, Some(key), &[]), JniValue::Int(0x0000_0101));
+        assert_eq!(key_get_key_code(&vm, Some(key), &[]), JniValue::Int(29));
+        assert_eq!(key_get_scan_code(&vm, Some(key), &[]), JniValue::Int(30));
+        assert_eq!(key_get_unicode_char(&vm, Some(key), &[]), JniValue::Int('a' as i32));
+        remove_key_event(key);
+        assert_eq!(key_get_key_code(&vm, Some(key), &[]), JniValue::Int(0));
+    }
+
+    #[test]
+    fn cookie_host_extraction_drops_credentials_port_path_and_query() {
+        assert_eq!(
+            cookie_host_of("https://user:pass@apis.roblox.com:443/v1/x?token=secret#frag"),
+            "apis.roblox.com"
+        );
+        assert_eq!(cookie_host_of("https://[::1]:8080/path"), "[::1]:8080");
+        assert_eq!(cookie_host_of("roblox.com/a?b=c"), "roblox.com");
     }
 }

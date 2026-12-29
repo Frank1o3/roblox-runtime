@@ -247,17 +247,15 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/libjnivm
 # (see its own header comment), so the Java audio surface builds identically
 # either way and reports an honestly empty device list on a tree that has no
 # backend behind it.
-add_library(roblox_jni_shim STATIC jni_shim.cpp android_classes.cpp game_activity.cpp init_params.cpp cookies.cpp deeplink.cpp clipboard.cpp permissions_transport.cpp local_storage.cpp legacy_stdio.cpp platform_classes.cpp unanswered_classes.cpp)
+add_library(roblox_jni_shim STATIC jni_shim.cpp jni_call_boundary.cpp android_classes.cpp init_params.cpp legacy_stdio.cpp platform_classes.cpp unanswered_classes.cpp)
 target_link_libraries(roblox_jni_shim PUBLIC jnivm)
 
-add_executable(roblox_permissions_transport_test EXCLUDE_FROM_ALL
-  permissions_transport.cpp permissions_transport_test.cpp)
-target_compile_options(roblox_permissions_transport_test PRIVATE -UNDEBUG)
-target_include_directories(roblox_permissions_transport_test PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/libjnivm/include)
-add_custom_command(TARGET roblox_permissions_transport_test POST_BUILD
-  COMMAND roblox_permissions_transport_test
-  COMMENT "Running PermissionsProtocol response transport checks")
-add_dependencies(roblox_jni_shim roblox_permissions_transport_test)
+add_executable(roblox_jni_call_boundary_test EXCLUDE_FROM_ALL
+  jni_call_boundary.cpp jni_call_boundary_test.cpp)
+target_compile_options(roblox_jni_call_boundary_test PRIVATE -UNDEBUG)
+add_custom_command(TARGET roblox_jni_call_boundary_test POST_BUILD
+  COMMAND roblox_jni_call_boundary_test
+  COMMENT "Running JNI native-call exception boundary checks")
+add_dependencies(roblox_jni_shim roblox_jni_call_boundary_test)
 
 install(TARGETS roblox_jni_shim jnivm logger ARCHIVE DESTINATION lib)

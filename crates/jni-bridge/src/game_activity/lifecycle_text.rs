@@ -4,22 +4,30 @@
 /// treated as "did not happen" rather than an error, matching
 /// `touch`/`key`'s convention.
 pub fn lifecycle(handle: i64, native_name: &str) -> Result<Option<()>, String> {
-    let name = CString::new(native_name).map_err(|e| e.to_string())?;
+    if handle == 0 {
+        return Err("no JavaVM, or no native handle".into());
+    }
+    let env = jnivm::current_env().ok_or("no JavaVM, or no native handle")?;
+    let Some(native) =
+        jnivm::registered_native("com/google/androidgamesdk/GameActivity", native_name)
+    else {
+        return Ok(None);
+    };
+    let activity = rust_game_activity_ref()?;
     let mut err = [0u8; 512];
-    // SAFETY: `handle` came from `initialize`; `name`/`err` outlive the call.
+    // SAFETY: registered (J)V GameActivity native called with live Rust-VM
+    // env and global activity reference.
     let rc = unsafe {
-        roblox_game_activity_lifecycle(
+        roblox_jni_invoke_long(
+            native,
+            env,
+            activity,
             handle,
-            name.as_ptr(),
             err.as_mut_ptr() as *mut c_char,
             err.len(),
         )
     };
-    match rc {
-        0 => Ok(Some(())),
-        -2 => Ok(None),
-        _ => Err(take_err_buf(&err)),
-    }
+    checked_native_call(rc, &err).map(Some)
 }
 
 /// `onWindowFocusChangedNative(hasFocus)`. `start` already drives the
@@ -30,24 +38,68 @@ pub fn lifecycle(handle: i64, native_name: &str) -> Result<Option<()>, String> {
 /// Android text fields receive state, not keystrokes, which is why keys
 /// alone left the login form's boxes empty.
 pub fn text_input(handle: i64, text: &str, sel_start: i32, sel_end: i32) -> Result<(), String> {
-    let t = CString::new(text).map_err(|e| e.to_string())?;
-    let mut err = [0u8; 512];
-    // SAFETY: `t` and `err` outlive the call.
-    let rc = unsafe {
-        roblox_game_activity_text_input(
-            handle,
-            t.as_ptr(),
-            sel_start,
-            sel_end,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(take_err_buf(&err))
-    }
+    let native = jnivm::registered_native(
+        "com/google/androidgamesdk/GameActivity",
+        "onTextInputEventNative",
+    )
+    .ok_or("onTextInputEventNative was never registered")?;
+    let activity = rust_game_activity_ref()?;
+    with_rust_local_frame(8, |env| {
+        let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+        let thread = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+        let state_class = vm
+            .find_or_define_class("com/google/androidgamesdk/gametextinput/State")
+            .map_err(|error| error.to_string())?;
+        let state = vm
+            .new_local_object(&thread, state_class, jnivm::ObjectValue::Opaque)
+            .map_err(|error| error.to_string())?;
+        let string_class = vm
+            .find_or_define_class("java/lang/String")
+            .map_err(|error| error.to_string())?;
+        let text = vm
+            .new_local_object(
+                &thread,
+                string_class,
+                jnivm::ObjectValue::String(text.encode_utf16().collect()),
+            )
+            .map_err(|error| error.to_string())?;
+        for (name, descriptor, value) in [
+            (
+                "text",
+                "Ljava/lang/String;",
+                jnivm::JniValue::Object(Some(text)),
+            ),
+            ("selectionStart", "I", jnivm::JniValue::Int(sel_start)),
+            ("selectionEnd", "I", jnivm::JniValue::Int(sel_end)),
+            ("composingRegionStart", "I", jnivm::JniValue::Int(-1)),
+            ("composingRegionEnd", "I", jnivm::JniValue::Int(-1)),
+        ] {
+            let field = vm
+                .find_field(state_class, name, descriptor, false)
+                .map_err(|error| error.to_string())?;
+            vm.set_field_value(field, Some(state), value)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut error = [0u8; 512];
+        // SAFETY: native is the registered (J, State) callback; the activity
+        // reference is global and the State belongs to this local frame.
+        let rc = unsafe {
+            roblox_jni_invoke_long_object(
+                native,
+                env,
+                activity,
+                handle,
+                state.raw() as usize as *mut c_void,
+                error.as_mut_ptr() as *mut c_char,
+                error.len(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_err_buf(&error))
+        }
+    })
 }
 
 /// `NativeGLInterface.nativePassKeyEvent` — Roblox's own keyboard path.
@@ -55,13 +107,9 @@ pub fn text_input(handle: i64, text: &str, sel_start: i32, sel_end: i32) -> Resu
 ///
 /// # Safety
 ///
-/// `native` must be a live pointer to the exported JNI native this call
-/// names, obtained via [`Library::symbol`] (or the module-level dlsym
-/// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `native` must be the live exported JNI native for `NativeGLInterface`,
+/// obtained from the mapped `libroblox.so`, which the runtime does not unload.
+/// The Rust VM supplies the `JNIEnv` and class reference.
 pub unsafe fn pass_key_event(
     native: *mut c_void,
     down: bool,
@@ -69,23 +117,30 @@ pub unsafe fn pass_key_event(
     key_code: i32,
     is_repeat: bool,
 ) -> Result<(), String> {
-    let mut err = [0u8; 512];
-    // SAFETY: `err` outlives the call.
+    if native.is_null() {
+        return Err("nativePassKeyEvent is not exported".into());
+    }
+    let (env, class) = native_interface("com/roblox/engine/jni/NativeGLInterface")?;
+    let mut error = [0u8; 512];
+    // SAFETY: `native` has the dex descriptor above and env/class belong to the
+    // Rust VM. The C++ boundary preserves the former forwarder's catch behavior.
     let rc = unsafe {
-        roblox_input_key_event(
+        roblox_jni_invoke_key(
             native,
-            down as c_int,
+            env,
+            class,
+            u8::from(down),
             scan_code,
             key_code,
-            is_repeat as c_int,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
+            u8::from(is_repeat),
+            error.as_mut_ptr() as *mut c_char,
+            error.len(),
         )
     };
     if rc == 0 {
         Ok(())
     } else {
-        Err(take_err_buf(&err))
+        Err(take_err_buf(&error))
     }
 }
 
@@ -93,28 +148,18 @@ pub unsafe fn pass_key_event(
 /// `None` when nothing is focused — text must then not be sent at all,
 /// rather than sent to handle 0, which is what left the login form empty.
 pub fn focused_textbox() -> Option<i64> {
-    // SAFETY: a plain atomic load on the C++ side.
-    match unsafe { roblox_textbox_handle() } {
+    match crate::hooks::textbox_handle() {
         0 => None,
         h => Some(h),
     }
 }
 
-/// Bumped on every focus change. Editing state keyed on this reseeds when
-/// focus moves, without comparing handles — a handle can be reused once a
-/// box is destroyed, so equal handles do not imply the same box.
 pub fn textbox_generation() -> u32 {
-    // SAFETY: a plain atomic load on the C++ side.
-    unsafe { roblox_textbox_generation() as u32 }
+    crate::hooks::textbox_generation()
 }
 
-/// Bumped by `onLuaTextBoxPropertyChangedCallback`, deliberately a
-/// separate counter from [`textbox_generation`] — see the comment on
-/// `g_textbox_property_generation` in `crates/native-sys/native/android_classes.cpp` for
-/// why folding the two together would be wrong, not just redundant.
 pub fn textbox_property_generation() -> u32 {
-    // SAFETY: a plain atomic load on the C++ side.
-    unsafe { roblox_textbox_property_generation() as u32 }
+    crate::hooks::textbox_property_generation()
 }
 
 /// The spec for the editor that has to be drawn over the focused text box,
@@ -227,25 +272,17 @@ pub struct RawTextBoxInfo {
 /// and hides the fact that the value never arrived.
 /// How many times the engine has announced that it is starting an experience.
 pub fn experiences_started() -> u32 {
-    // SAFETY: a plain atomic load on the C++ side.
-    unsafe { roblox_experiences_started() }
+    crate::hooks::experiences_started()
 }
 
 /// How many times the engine has reported a nonzero place finished loading.
-///
-/// `gameLoadedCallback` and `onGameLoaded` bump it. Place id 0 is ignored
-/// because Roblox reports it for app-shell transitions too. The join watchdog
-/// waits for this count to move, so a Home callback cannot look like a
-/// successful experience join.
 pub fn games_loaded() -> u32 {
-    // SAFETY: a plain atomic load on the C++ side.
-    unsafe { roblox_games_loaded() }
+    crate::hooks::games_loaded()
 }
 
 /// The most recent nonzero loaded place id, or 0 if none has been reported.
 pub fn last_place() -> i64 {
-    // SAFETY: a plain atomic load on the C++ side.
-    unsafe { roblox_last_place() }
+    crate::hooks::last_place()
 }
 
 #[cfg(test)]
@@ -284,36 +321,92 @@ mod join_completion_tests {
 /// `native` must be a live pointer to the exported JNI native this call
 /// names, obtained via [`Library::symbol`] (or the module-level dlsym
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
-/// `dlclose`s. The C shim supplies the `JNIEnv`/`jobject` it invokes the
-/// native with from the process's own `JavaVM`, not from anything passed
-/// here -- so the one thing this call cannot check is that `native` really
-/// is that resolved export and not a stale, null-masked, or wrong pointer.
+/// `dlclose`s. The Rust VM supplies the `JNIEnv` and class reference; the
+/// native's returned object must be a Rust VM reference created by the
+/// registered `NativeTextBoxInfo` factory.
 pub unsafe fn textbox_info_now(native: *mut c_void) -> Result<Option<RawTextBoxInfo>, String> {
-    let mut info = RawTextBoxInfo::default();
-    let mut err = [0u8; 512];
-    // SAFETY: `info` is a live, fully initialised mirror of the C++ struct
-    // and `err` outlives the call; both are only written into.
-    let rc = unsafe {
-        roblox_textbox_info_now(
-            native,
-            &mut info as *mut RawTextBoxInfo,
-            err.as_mut_ptr() as *mut c_char,
-            err.len(),
-        )
-    };
-    match rc {
-        1 => Ok(Some(info)),
-        0 => Ok(None),
-        _ => Err(take_err_buf(&err)),
+    if native.is_null() {
+        return Err("nativeGetTextBoxInfo is not exported".into());
+    }
+
+    let vm = jnivm::process_vm().ok_or("Rust JavaVM has not been created")?;
+    let vm_env = vm.get_env().unwrap_or_else(|| vm.attach_current_thread());
+    vm.push_local_frame(&vm_env, 16)
+        .map_err(|error| format!("could not open JNI local frame: {error}"))?;
+
+    let result = (|| {
+        let env = jnivm::current_env().ok_or("Rust JNIEnv is unavailable")?;
+        let class = jnivm::class_ref("com/roblox/engine/jni/NativeGLInterface")?;
+        let mut object = std::ptr::null_mut();
+        let mut error = [0u8; 512];
+        // SAFETY: caller guarantees the live JNI native; env/class belong to
+        // this Rust VM, and the C++ trampoline catches native exceptions.
+        let rc = unsafe {
+            roblox_jni_invoke_object0(
+                native,
+                env,
+                class,
+                &mut object,
+                error.as_mut_ptr() as *mut c_char,
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(take_err_buf(&error));
+        }
+        if object.is_null() {
+            return Ok(None);
+        }
+        let Some(info) = crate::hooks::take_native_text_box_info(jnivm::ObjectId::from_raw(
+            object as usize as u64,
+        )) else {
+            return Ok(None);
+        };
+        Ok(Some(RawTextBoxInfo {
+            x: info.x,
+            y: info.y,
+            width: info.width,
+            height: info.height,
+            font_size: info.font_size,
+            multiline: info.multiline,
+            x_alignment: info.x_alignment,
+            y_alignment: info.y_alignment,
+            text_color: info.text_color,
+            font: info.font,
+            text_input_type: info.text_input_type,
+            return_key_type: info.return_key_type,
+            manual_focus_release: info.manual_focus_release,
+            text_wrapped: info.text_wrapped,
+            z14: info.z14,
+        }))
+    })();
+
+    let pop = vm.pop_local_frame(&vm_env, None);
+    match (result, pop) {
+        (Ok(info), Ok(_)) => Ok(info),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(format!("could not close JNI local frame: {error}")),
     }
 }
 
 pub fn focused_textbox_info() -> Option<RawTextBoxInfo> {
-    let mut info = RawTextBoxInfo::default();
-    // SAFETY: `info` is a live, fully initialised mirror of the C++ struct
-    // and outlives the call, which only copies into it.
-    let known = unsafe { roblox_textbox_info(&mut info as *mut RawTextBoxInfo) };
-    if known == 0 { None } else { Some(info) }
+    crate::hooks::textbox_info().map(|info| RawTextBoxInfo {
+        x: info.x,
+        y: info.y,
+        width: info.width,
+        height: info.height,
+        font_size: info.font_size,
+        multiline: info.multiline,
+        x_alignment: info.x_alignment,
+        y_alignment: info.y_alignment,
+        text_color: info.text_color,
+        font: info.font,
+        text_input_type: info.text_input_type,
+        return_key_type: info.return_key_type,
+        manual_focus_release: info.manual_focus_release,
+        text_wrapped: info.text_wrapped,
+        z14: info.z14,
+    })
 }
 
 /// Every native the engine has registered on `class_name`, and where each
@@ -347,11 +440,5 @@ pub fn registered_natives(class_name: &str) -> String {
 
 /// The focused box's contents, as the engine reported them at focus time.
 pub fn textbox_text() -> String {
-    let mut buf = vec![0u8; 4096];
-    // SAFETY: `buf` is writable for its full length and outlives the call.
-    let n = unsafe { roblox_textbox_text(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
-    if n <= 0 {
-        return String::new();
-    }
-    String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+    crate::hooks::textbox_text()
 }
