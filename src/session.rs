@@ -317,10 +317,10 @@ extern "C" fn identity_logged_out() {
     let session_dir = active.lock().ok().and_then(|active| active.clone());
     if let Some(session_dir) = session_dir {
         for file in [IDENTITY_FILE, "roblox-cookies"] {
-            if let Err(error) = std::fs::remove_file(session_dir.join(file)) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[session] could not clear signed-out session data: {error}");
-                }
+            if let Err(error) = std::fs::remove_file(session_dir.join(file))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("[session] could not clear signed-out session data: {error}");
             }
         }
     }

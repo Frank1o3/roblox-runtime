@@ -532,16 +532,21 @@ fn invoke(
     receiver: Option<crate::ObjectId>,
     raw_args: jni::va_list,
 ) -> Option<JniValue> {
-    let Some(vm) = vm() else { return None };
+    let vm = vm()?;
     let method = MethodId(method as usize as u64);
     let descriptor = vm.method_descriptor_arc(method)?;
     let signature = vm.method_signature_c(method)?;
+    // SAFETY: an all-zero jvalue is a valid uninitialised slot; the native
+    // decoder fills each slot according to the method signature before it is
+    // read by `from_raw_jvalue`.
     let mut raw_arguments =
         vec![unsafe { std::mem::zeroed::<jni::jvalue>() }; descriptor.parameters.len()];
     let capacity = i32::try_from(raw_arguments.len()).ok()?;
     // The platform owns `va_list`'s representation. The native shim copies
     // and decodes it with the target C ABI so handlers such as ClassLoader's
     // `loadClass(String)` receive the class name instead of a default null.
+    // SAFETY: `signature` and `raw_arguments` are live for the call, and the
+    // shim writes at most `capacity` values into the validated buffer.
     let status = unsafe {
         roblox_jni_decode_va_list(
             signature.as_ptr(),
@@ -570,7 +575,11 @@ fn invoke(
         .parameters
         .iter()
         .zip(raw_arguments)
-        .map(|(ty, raw)| unsafe { from_raw_jvalue(ty, raw) })
+        .map(|(ty, raw)| {
+            // SAFETY: each raw jvalue was decoded for the matching parameter
+            // type by `roblox_jni_decode_va_list`.
+            unsafe { from_raw_jvalue(ty, raw) }
+        })
         .collect::<Vec<_>>();
     match dispatch_method(vm, method, receiver, &arguments) {
         Ok(value) => Some(value),
@@ -582,20 +591,27 @@ fn invoke(
 }
 
 unsafe fn from_raw_jvalue(ty: &crate::Type, value: jni::jvalue) -> JniValue {
-    match ty {
-        crate::Type::Boolean => JniValue::Boolean(unsafe { value.z }),
-        crate::Type::Byte => JniValue::Byte(unsafe { value.b }),
-        crate::Type::Char => JniValue::Char(unsafe { value.c }),
-        crate::Type::Short => JniValue::Short(unsafe { value.s }),
-        crate::Type::Int => JniValue::Int(unsafe { value.i }),
-        crate::Type::Long => JniValue::Long(unsafe { value.j }),
-        crate::Type::Float => JniValue::Float(unsafe { value.f }),
-        crate::Type::Double => JniValue::Double(unsafe { value.d }),
-        crate::Type::Object(_) | crate::Type::Array(_) => {
-            let object = unsafe { value.l };
-            JniValue::Object((!object.is_null()).then_some(crate::ObjectId(object as usize as u64)))
+    // SAFETY: the caller guarantees the active jvalue union member matches
+    // `ty` (the method descriptor parameter type); object/array handles are
+    // converted as opaque pointer-sized IDs and never dereferenced here.
+    unsafe {
+        match ty {
+            crate::Type::Boolean => JniValue::Boolean(value.z),
+            crate::Type::Byte => JniValue::Byte(value.b),
+            crate::Type::Char => JniValue::Char(value.c),
+            crate::Type::Short => JniValue::Short(value.s),
+            crate::Type::Int => JniValue::Int(value.i),
+            crate::Type::Long => JniValue::Long(value.j),
+            crate::Type::Float => JniValue::Float(value.f),
+            crate::Type::Double => JniValue::Double(value.d),
+            crate::Type::Object(_) | crate::Type::Array(_) => {
+                let object = value.l;
+                JniValue::Object(
+                    (!object.is_null()).then_some(crate::ObjectId(object as usize as u64)),
+                )
+            }
+            crate::Type::Void => JniValue::Void,
         }
-        crate::Type::Void => JniValue::Void,
     }
 }
 

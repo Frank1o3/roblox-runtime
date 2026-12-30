@@ -35,8 +35,8 @@ static PIPELINE_CAPTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 static SHADER_CAPTURE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 static PIPELINE_CAPTURE_RUN_ID: OnceLock<String> = OnceLock::new();
 static SHADER_MODULES: OnceLock<Mutex<HashMap<u64, ShaderModuleRecord>>> = OnceLock::new();
-static SHADER_REPLACEMENTS: OnceLock<RwLock<HashMap<String, HashMap<String, Vec<u8>>>>> =
-    OnceLock::new();
+type ShaderReplacements = RwLock<HashMap<String, HashMap<String, Vec<u8>>>>;
+static SHADER_REPLACEMENTS: OnceLock<ShaderReplacements> = OnceLock::new();
 static COMMAND_BUFFER_USAGE: OnceLock<Mutex<HashMap<u64, CommandBufferUsage>>> = OnceLock::new();
 static PIPELINE_USAGE: OnceLock<Mutex<HashMap<u64, PipelineUsage>>> = OnceLock::new();
 static PIPELINE_USAGE_SUBMITS: AtomicUsize = AtomicUsize::new(0);
@@ -123,6 +123,12 @@ fn raw(function: vk::PFN_vkVoidFunction) -> *mut c_void {
     super::loader::function_pointer(function)
 }
 
+fn wrapper(function: *const ()) -> unsafe extern "system" fn() {
+    // SAFETY: `function` is a non-null Vulkan system-ABI trampoline whose
+    // signature matches the requested entry point.
+    unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(function) }
+}
+
 pub(crate) extern "system" fn get_instance_proc_addr(
     instance: vk::Instance,
     name: *const c_char,
@@ -134,7 +140,8 @@ pub(crate) extern "system" fn get_instance_proc_addr(
         return None;
     }
     // SAFETY: Vulkan requires a NUL-terminated function name.
-    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let c_name = unsafe { CStr::from_ptr(name) };
+    let bytes = c_name.to_bytes();
     let wrapper = match bytes {
         b"vkGetInstanceProcAddr" => Some(get_instance_proc_addr as *const () as *mut c_void),
         b"vkCreateInstance" => Some(super::instance::create_instance as *const () as *mut c_void),
@@ -200,7 +207,7 @@ pub(crate) extern "system" fn get_instance_proc_addr(
             HOST_QUEUE_PRESENT.store(raw(function) as usize, Ordering::Relaxed);
             Some(super::swapchain::queue_present as *const () as *mut c_void)
         }
-        _ => return super::loader::host_proc(instance, unsafe { CStr::from_ptr(name) }),
+        _ => return super::loader::host_proc(instance, c_name),
     };
     // SAFETY: every address in `wrapper` is a Vulkan system-ABI trampoline.
     wrapper.map(|address| unsafe { std::mem::transmute(address) })
@@ -219,116 +226,72 @@ extern "system" fn get_device_proc_addr(
     let function: Function = unsafe { std::mem::transmute(address) };
     // SAFETY: Vulkan requires a NUL-terminated function name.
     let c_name = unsafe { CStr::from_ptr(name) };
+    // SAFETY: `function` is the host loader's vkGetDeviceProcAddr; `device`
+    // and `name` were supplied by the Vulkan caller and are forwarded
+    // unchanged.
+    let host_entry = unsafe { function(device, name) };
     match c_name.to_bytes() {
         b"vkCreateShaderModule" => {
-            HOST_CREATE_SHADER_MODULE.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(create_shader_module as *const ()) })
+            HOST_CREATE_SHADER_MODULE.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(create_shader_module as *const ()))
         }
         b"vkCreateGraphicsPipelines" => {
-            HOST_CREATE_GRAPHICS_PIPELINES.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(create_graphics_pipelines as *const ()) })
+            HOST_CREATE_GRAPHICS_PIPELINES.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(create_graphics_pipelines as *const ()))
         }
         b"vkCreateComputePipelines" => {
-            HOST_CREATE_COMPUTE_PIPELINES.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(create_compute_pipelines as *const ()) })
+            HOST_CREATE_COMPUTE_PIPELINES.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(create_compute_pipelines as *const ()))
         }
         b"vkBeginCommandBuffer" => {
-            HOST_BEGIN_COMMAND_BUFFER.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(begin_command_buffer as *const ()) })
+            HOST_BEGIN_COMMAND_BUFFER.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(begin_command_buffer as *const ()))
         }
         b"vkCmdBindPipeline" => {
-            HOST_CMD_BIND_PIPELINE.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_bind_pipeline as *const ()) })
+            HOST_CMD_BIND_PIPELINE.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_bind_pipeline as *const ()))
         }
         b"vkCmdDraw" => {
-            HOST_CMD_DRAW.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_draw as *const ()) })
+            HOST_CMD_DRAW.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_draw as *const ()))
         }
         b"vkCmdDrawIndexed" => {
-            HOST_CMD_DRAW_INDEXED.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_draw_indexed as *const ()) })
+            HOST_CMD_DRAW_INDEXED.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_draw_indexed as *const ()))
         }
         b"vkCmdDrawIndirect" => {
-            HOST_CMD_DRAW_INDIRECT.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_draw_indirect as *const ()) })
+            HOST_CMD_DRAW_INDIRECT.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_draw_indirect as *const ()))
         }
         b"vkCmdDrawIndexedIndirect" => {
-            HOST_CMD_DRAW_INDEXED_INDIRECT.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_draw_indexed_indirect as *const ()) })
+            HOST_CMD_DRAW_INDEXED_INDIRECT.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_draw_indexed_indirect as *const ()))
         }
         b"vkCmdExecuteCommands" => {
-            HOST_CMD_EXECUTE_COMMANDS.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_execute_commands as *const ()) })
+            HOST_CMD_EXECUTE_COMMANDS.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_execute_commands as *const ()))
         }
         b"vkCmdDispatch" => {
-            HOST_CMD_DISPATCH.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(cmd_dispatch as *const ()) })
+            HOST_CMD_DISPATCH.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(cmd_dispatch as *const ()))
         }
         b"vkQueueSubmit" => {
-            HOST_QUEUE_SUBMIT.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(queue_submit as *const ()) })
+            HOST_QUEUE_SUBMIT.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(queue_submit as *const ()))
         }
         b"vkQueueSubmit2" | b"vkQueueSubmit2KHR" => {
-            HOST_QUEUE_SUBMIT2.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(queue_submit2 as *const ()) })
+            HOST_QUEUE_SUBMIT2.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(queue_submit2 as *const ()))
         }
         b"vkCreateSwapchainKHR" => {
-            HOST_CREATE_SWAPCHAIN.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(super::swapchain::create_swapchain as *const ()) })
+            HOST_CREATE_SWAPCHAIN.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(super::swapchain::create_swapchain as *const ()))
         }
         b"vkQueuePresentKHR" => {
-            HOST_QUEUE_PRESENT.store(
-                raw(unsafe { function(device, name) }) as usize,
-                Ordering::Relaxed,
-            );
-            Some(unsafe { std::mem::transmute(super::swapchain::queue_present as *const ()) })
+            HOST_QUEUE_PRESENT.store(raw(host_entry) as usize, Ordering::Relaxed);
+            Some(wrapper(super::swapchain::queue_present as *const ()))
         }
-        _ => {
-            // SAFETY: host GDeviceProcAddr is called with the original device/name.
-            unsafe { function(device, name) }
-        }
+        _ => host_entry,
     }
 }
 
@@ -400,10 +363,12 @@ extern "system" fn create_shader_module(
                 });
                 if let Some(replacement) = replacement {
                     let words = replacement
-                        .chunks_exact(4)
-                        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| u32::from_le_bytes(*word))
                         .collect::<Vec<_>>();
-                    let mut changed = create_info.clone();
+                    let mut changed = *create_info;
                     changed.code_size = replacement.len();
                     changed.p_code = words.as_ptr();
                     replacement_words = Some(words);
@@ -432,14 +397,14 @@ extern "system" fn create_shader_module(
         let handle = unsafe { (*output).as_raw() };
         let file_name = save_shader_module(&bytes, flags, &digest);
         let modules = SHADER_MODULES.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut modules) = modules.lock() {
-            if let Some(record) = bounded_entry(&mut modules, handle, MAX_TRACKED_SHADER_MODULES) {
-                *record = ShaderModuleRecord {
-                    digest,
-                    file_name,
-                    byte_len: bytes.len(),
-                };
-            }
+        if let Ok(mut modules) = modules.lock()
+            && let Some(record) = bounded_entry(&mut modules, handle, MAX_TRACKED_SHADER_MODULES)
+        {
+            *record = ShaderModuleRecord {
+                digest,
+                file_name,
+                byte_len: bytes.len(),
+            };
         }
     }
     result
@@ -472,7 +437,10 @@ where
 /// not full SPIR-V validation; the Vulkan driver remains responsible for validating
 /// module structure and interfaces.
 fn spirv_entry_stages(bytes: &[u8]) -> Vec<&'static str> {
-    if bytes.len() < 20 || bytes.len() % 4 != 0 || !bytes.starts_with(&[0x03, 0x02, 0x23, 0x07]) {
+    if bytes.len() < 20
+        || !bytes.len().is_multiple_of(4)
+        || !bytes.starts_with(&[0x03, 0x02, 0x23, 0x07])
+    {
         return Vec::new();
     }
     let word = |index: usize| {
@@ -504,10 +472,10 @@ fn spirv_entry_stages(bytes: &[u8]) -> Vec<&'static str> {
                 5 => Some("compute"),
                 _ => None,
             };
-            if let Some(stage) = stage {
-                if !stages.contains(&stage) {
-                    stages.push(stage);
-                }
+            if let Some(stage) = stage
+                && !stages.contains(&stage)
+            {
+                stages.push(stage);
             }
         }
         cursor += count;
@@ -517,53 +485,6 @@ fn spirv_entry_stages(bytes: &[u8]) -> Vec<&'static str> {
 
 fn replacement_stage_matches(stage: &str, entry_stages: &[&str]) -> bool {
     entry_stages.contains(&stage)
-}
-
-#[cfg(test)]
-mod shader_stage_tests {
-    use super::{bounded_entry, spirv_entry_stages};
-
-    fn module(models: &[u32]) -> Vec<u8> {
-        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 2, 0];
-        for model in models {
-            // OpEntryPoint, execution model, result id, and a NUL-terminated name.
-            words.extend([0x0004_000f, *model, 1, 0]);
-        }
-        words.into_iter().flat_map(u32::to_le_bytes).collect()
-    }
-
-    #[test]
-    fn identifies_declared_execution_stages() {
-        assert_eq!(spirv_entry_stages(&module(&[0, 4])), ["vertex", "fragment"]);
-    }
-
-    #[test]
-    fn malformed_instruction_stream_cannot_match_a_stage() {
-        let mut bytes = module(&[5]);
-        bytes[20..24].copy_from_slice(&0x0000_000f_u32.to_le_bytes());
-        assert!(spirv_entry_stages(&bytes).is_empty());
-    }
-
-    #[test]
-    fn rejects_non_spirv_and_short_modules() {
-        assert!(spirv_entry_stages(&[0, 0, 0, 0]).is_empty());
-        assert!(spirv_entry_stages(&module(&[5])[..16]).is_empty());
-    }
-
-    #[test]
-    fn replacement_requires_digest_stage_pair_to_match() {
-        let stages = spirv_entry_stages(&module(&[4]));
-        assert!(super::replacement_stage_matches("fragment", &stages));
-        assert!(!super::replacement_stage_matches("vertex", &stages));
-    }
-
-    #[test]
-    fn tracking_maps_accept_existing_keys_but_refuse_growth_past_limit() {
-        let mut map = std::collections::HashMap::from([(1, 10)]);
-        *bounded_entry(&mut map, 1, 1).expect("existing entry remains available") = 11;
-        assert!(bounded_entry(&mut map, 2, 1).is_none());
-        assert_eq!(map, [(1, 11)].into());
-    }
 }
 
 pub(crate) fn capture_gl_shader_source(shader: u32, shader_type: u32, source: &[u8]) {
@@ -620,17 +541,14 @@ pub(crate) fn capture_gl_shader_source(shader: u32, shader_type: u32, source: &[
         .create(true)
         .append(true)
         .open(log_path)
+        && let Err(error) = file.write_all(&line)
     {
-        if let Err(error) = file.write_all(&line) {
-            eprintln!("[graphics] failed to append OpenGL shader record: {error}");
-        }
+        eprintln!("[graphics] failed to append OpenGL shader record: {error}");
     }
 }
 
 fn save_shader_module(bytes: &[u8], flags: u32, digest: &str) -> Option<String> {
-    let Some(directory) = SHADER_CAPTURE_DIR.get() else {
-        return None;
-    };
+    let directory = SHADER_CAPTURE_DIR.get()?;
     let sequence = SHADER_CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let file_name = format!("shader-{sequence:06}-{digest}.spv");
     let path = directory.join(&file_name);
@@ -1208,7 +1126,7 @@ fn record_submitted_buffers(command_buffers: &[vk::CommandBuffer]) {
     drop(aggregate);
     drop(states);
     let submit_number = PIPELINE_USAGE_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
-    if submit_number % 120 == 0 {
+    if submit_number.is_multiple_of(120) {
         flush_pipeline_usage("periodic");
     }
 }
@@ -1414,4 +1332,51 @@ extern "system" fn create_device(
         PHYSICAL_DEVICE.store(physical_device.as_raw() as usize, Ordering::Relaxed);
     }
     result
+}
+
+#[cfg(test)]
+mod shader_stage_tests {
+    use super::{bounded_entry, spirv_entry_stages};
+
+    fn module(models: &[u32]) -> Vec<u8> {
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 2, 0];
+        for model in models {
+            // OpEntryPoint, execution model, result id, and a NUL-terminated name.
+            words.extend([0x0004_000f, *model, 1, 0]);
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn identifies_declared_execution_stages() {
+        assert_eq!(spirv_entry_stages(&module(&[0, 4])), ["vertex", "fragment"]);
+    }
+
+    #[test]
+    fn malformed_instruction_stream_cannot_match_a_stage() {
+        let mut bytes = module(&[5]);
+        bytes[20..24].copy_from_slice(&0x0000_000f_u32.to_le_bytes());
+        assert!(spirv_entry_stages(&bytes).is_empty());
+    }
+
+    #[test]
+    fn rejects_non_spirv_and_short_modules() {
+        assert!(spirv_entry_stages(&[0, 0, 0, 0]).is_empty());
+        assert!(spirv_entry_stages(&module(&[5])[..16]).is_empty());
+    }
+
+    #[test]
+    fn replacement_requires_digest_stage_pair_to_match() {
+        let stages = spirv_entry_stages(&module(&[4]));
+        assert!(super::replacement_stage_matches("fragment", &stages));
+        assert!(!super::replacement_stage_matches("vertex", &stages));
+    }
+
+    #[test]
+    fn tracking_maps_accept_existing_keys_but_refuse_growth_past_limit() {
+        let mut map = std::collections::HashMap::from([(1, 10)]);
+        *bounded_entry(&mut map, 1, 1).expect("existing entry remains available") = 11;
+        assert!(bounded_entry(&mut map, 2, 1).is_none());
+        assert_eq!(map, [(1, 11)].into());
+    }
 }

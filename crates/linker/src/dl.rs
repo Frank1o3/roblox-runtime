@@ -121,15 +121,20 @@ pub fn register_mapped_object(
     });
 }
 
+/// # Safety
+///
+/// `filename` must be null or point to a NUL-terminated C string that remains
+/// valid for the duration of the call.
 pub unsafe extern "C" fn rust_dlopen(filename: *const c_char, _flags: c_int) -> *mut c_void {
     if filename.is_null() {
-        return 1 as *mut c_void; // Global handle
+        return std::ptr::dangling_mut::<c_void>(); // Global handle
     }
 
+    // SAFETY: the caller guarantees a non-null NUL-terminated string.
     let raw_name = unsafe { CStr::from_ptr(filename) }.to_string_lossy();
     let name = raw_name.trim();
     if name.is_empty() {
-        return 1 as *mut c_void;
+        return std::ptr::dangling_mut::<c_void>();
     }
 
     let soname = Path::new(name)
@@ -170,12 +175,18 @@ pub unsafe extern "C" fn rust_dlopen(filename: *const c_char, _flags: c_int) -> 
     std::ptr::null_mut()
 }
 
+/// # Safety
+///
+/// `symbol` must be null or point to a NUL-terminated C string that remains
+/// valid for the duration of the call. `handle` must be null, `RTLD_DEFAULT`,
+/// `RTLD_NEXT`, or a handle previously returned by [`rust_dlopen`].
 pub unsafe extern "C" fn rust_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
     if symbol.is_null() {
         set_dlerror("null symbol name passed to dlsym");
         return std::ptr::null_mut();
     }
 
+    // SAFETY: the caller guarantees a non-null NUL-terminated string.
     let raw_name = unsafe { CStr::from_ptr(symbol) }.to_string_lossy();
     let sym_name = raw_name.as_ref();
 
@@ -192,17 +203,17 @@ pub unsafe extern "C" fn rust_dlsym(handle: *mut c_void, symbol: *const c_char) 
 
     match kind {
         HandleKind::Object(idx) => {
-            if let Some(obj) = guard.mapped_objects.get(idx) {
-                if let Some(&addr) = obj.symbols.get(sym_name) {
-                    return addr as *mut c_void;
-                }
+            if let Some(obj) = guard.mapped_objects.get(idx)
+                && let Some(&addr) = obj.symbols.get(sym_name)
+            {
+                return addr as *mut c_void;
             }
         }
         HandleKind::Registered(ref lib_name) => {
-            if let Some(lib_symbols) = guard.registered_libraries.get(lib_name) {
-                if let Some(&addr) = lib_symbols.get(sym_name) {
-                    return addr as *mut c_void;
-                }
+            if let Some(lib_symbols) = guard.registered_libraries.get(lib_name)
+                && let Some(&addr) = lib_symbols.get(sym_name)
+            {
+                return addr as *mut c_void;
             }
         }
         HandleKind::Global => {}
@@ -237,10 +248,17 @@ pub unsafe extern "C" fn rust_dlsym(handle: *mut c_void, symbol: *const c_char) 
     std::ptr::null_mut()
 }
 
+/// # Safety
+///
+/// `_handle` must be null or a handle previously returned by [`rust_dlopen`].
 pub unsafe extern "C" fn rust_dlclose(_handle: *mut c_void) -> c_int {
     0
 }
 
+/// # Safety
+///
+/// The returned pointer, if non-null, is allocated with `CString::into_raw` and
+/// must be freed by the caller (or leaked, matching `dlerror` ownership).
 pub unsafe extern "C" fn rust_dlerror() -> *mut c_char {
     LAST_DLERROR.with(|cell| {
         cell.borrow_mut()
@@ -250,6 +268,10 @@ pub unsafe extern "C" fn rust_dlerror() -> *mut c_char {
     })
 }
 
+/// # Safety
+///
+/// `info` must be null or point to writable `libc::Dl_info` storage. `addr`
+/// may be any address; it is never dereferenced.
 pub unsafe extern "C" fn rust_dladdr(addr: *mut c_void, info: *mut libc::Dl_info) -> c_int {
     if info.is_null() {
         return 0;
@@ -260,6 +282,7 @@ pub unsafe extern "C" fn rust_dladdr(addr: *mut c_void, info: *mut libc::Dl_info
 
     for obj in &guard.mapped_objects {
         if target_addr >= obj.base && target_addr < obj.base + obj.span {
+            // SAFETY: the null check above guarantees `info` is writable.
             unsafe {
                 (*info).dli_fname = obj.c_soname.as_ptr();
                 (*info).dli_fbase = obj.base as *mut c_void;
@@ -295,14 +318,26 @@ pub unsafe extern "C" fn rust_dladdr(addr: *mut c_void, info: *mut libc::Dl_info
     0
 }
 
+/// # Safety
+///
+/// `symbol` must be null or point to a NUL-terminated C string that remains
+/// valid for the duration of the call. `handle` must be null, `RTLD_DEFAULT`,
+/// `RTLD_NEXT`, or a handle previously returned by [`rust_dlopen`].
+/// `_version` is ignored and may be any value.
 pub unsafe extern "C" fn rust_dlvsym(
     handle: *mut c_void,
     symbol: *const c_char,
     _version: *const c_char,
 ) -> *mut c_void {
+    // SAFETY: the caller guarantees the same preconditions as `rust_dlsym`.
     unsafe { rust_dlsym(handle, symbol) }
 }
 
+/// # Safety
+///
+/// `callback` must be null or a valid function pointer callable with the
+/// provided `data`. `data` is passed through unchanged and must be valid for
+/// whatever the callback expects.
 pub unsafe extern "C" fn rust_dl_iterate_phdr(
     callback: Option<
         unsafe extern "C" fn(
@@ -333,6 +368,8 @@ pub unsafe extern "C" fn rust_dl_iterate_phdr(
             dlpi_tls_data: std::ptr::null_mut(),
         };
 
+        // SAFETY: `cb` is a caller-supplied callback, `info` is a valid
+        // descriptor for this object, and `data` is passed through unchanged.
         let ret = unsafe { cb(&mut info, std::mem::size_of::<libc::dl_phdr_info>(), data) };
         if ret != 0 {
             return ret;

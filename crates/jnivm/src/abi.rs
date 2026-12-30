@@ -25,17 +25,6 @@ static VM_HANDLE: OnceLock<usize> = OnceLock::new();
 static UTF8_BUFFERS: OnceLock<Mutex<HashMap<usize, CString>>> = OnceLock::new();
 static UTF16_BUFFERS: OnceLock<Mutex<HashMap<usize, Box<[u16]>>>> = OnceLock::new();
 
-unsafe extern "C" {
-    fn roblox_jni_compat_reference_kind(object: jni::jobject) -> i32;
-    fn roblox_jni_compat_push_local_frame(capacity: jni::jint) -> jni::jint;
-    fn roblox_jni_compat_pop_local_frame(result: jni::jobject) -> jni::jobject;
-    fn roblox_jni_compat_new_global_ref(object: jni::jobject) -> jni::jobject;
-    fn roblox_jni_compat_new_local_ref(object: jni::jobject) -> jni::jobject;
-    fn roblox_jni_compat_delete_global_ref(object: jni::jobject);
-    fn roblox_jni_compat_delete_local_ref(object: jni::jobject);
-    fn roblox_jni_compat_is_same_object(left: jni::jobject, right: jni::jobject) -> jni::jboolean;
-}
-
 thread_local! {
     /// Points to a boxed `JNIEnv` table pointer, the layout expected by JNI.
     static THREAD_ENV: ThreadEnvHandle = const { ThreadEnvHandle(Cell::new(0)) };
@@ -118,19 +107,27 @@ pub unsafe extern "C" fn roblox_registered_natives(
     unsafe { *out = 0 };
 
     let Some(vm) = vm() else {
+        // SAFETY: the early checks above guarantee `out` is writable for
+        // `out_len` bytes.
         unsafe { copy_c_string("no JNI VM yet", out, out_len) };
         return -1;
     };
     // SAFETY: the caller passes a null-terminated class name.
     let Ok(class_name) = unsafe { CStr::from_ptr(class_name) }.to_str() else {
+        // SAFETY: the early checks above guarantee `out` is writable for
+        // `out_len` bytes.
         unsafe { copy_c_string("invalid class name", out, out_len) };
         return -1;
     };
     let Ok(class) = vm.find_class(class_name) else {
+        // SAFETY: the early checks above guarantee `out` is writable for
+        // `out_len` bytes.
         unsafe { copy_c_string("class not registered", out, out_len) };
         return 0;
     };
     let Some(natives) = vm.registered_natives(class) else {
+        // SAFETY: the early checks above guarantee `out` is writable for
+        // `out_len` bytes.
         unsafe { copy_c_string("class not registered", out, out_len) };
         return 0;
     };
@@ -139,6 +136,8 @@ pub unsafe extern "C" fn roblox_registered_natives(
         .map(|(name, function)| format!("{name}@{function:#x}"))
         .collect::<Vec<_>>()
         .join(" ");
+    // SAFETY: the early checks above guarantee `out` is writable for
+    // `out_len` bytes.
     unsafe { copy_c_string(&listing, out, out_len) };
     i32::try_from(natives.len()).unwrap_or(i32::MAX)
 }
@@ -159,11 +158,12 @@ include!("abi/direct_buffer.rs");
 
 fn env_table() -> *const jni::JNINativeInterface_ {
     *ENV_TABLE.get_or_init(|| {
-        // All-zero is a valid initial value for a C function table: null
-        // function pointers mean an entry has not been implemented yet.
+        // SAFETY: all-zero is a valid initial value for a C function table:
+        // null function pointers mean an entry has not been implemented yet.
         let mut table: jni::JNINativeInterface_ = unsafe { std::mem::zeroed() };
-        // jni-sys 0.4 exposes each versioned prefix as a union member and
-        // stores plain C function pointers rather than Option<fn>.
+        // SAFETY: jni-sys 0.4 exposes each versioned prefix as a union member
+        // and stores plain C function pointers rather than Option<fn>; the
+        // zeroed table is live and this method overwrites every slot below.
         let slots = unsafe { &mut table.v24 };
         slots.GetVersion = get_version;
         slots.FindClass = find_class;
@@ -219,6 +219,8 @@ fn env_table() -> *const jni::JNINativeInterface_ {
         slots.DeleteLocalRef = delete_local_ref;
         slots.NewGlobalRef = new_global_ref;
         slots.DeleteGlobalRef = delete_global_ref;
+        slots.NewWeakGlobalRef = new_weak_global_ref;
+        slots.DeleteWeakGlobalRef = delete_weak_global_ref;
         slots.IsSameObject = is_same_object;
         slots.ExceptionCheck = exception_check;
         slots.ExceptionClear = exception_clear;
@@ -278,6 +280,7 @@ fn env_table() -> *const jni::JNINativeInterface_ {
         slots.NewDirectByteBuffer = new_direct_byte_buffer;
         slots.GetDirectBufferAddress = get_direct_buffer_address;
         slots.GetDirectBufferCapacity = get_direct_buffer_capacity;
+        slots.GetObjectRefType = get_object_ref_type;
         slots.NewObjectArray = new_object_array;
         slots.GetObjectArrayElement = get_object_array_element;
         slots.SetObjectArrayElement = set_object_array_element;
@@ -323,7 +326,11 @@ fn env_table() -> *const jni::JNINativeInterface_ {
 
 fn vm_table() -> *const jni::JNIInvokeInterface_ {
     *VM_TABLE.get_or_init(|| {
+        // SAFETY: all-zero is a valid initial C function table; every slot
+        // used below is overwritten before the table is published.
         let mut table: jni::JNIInvokeInterface_ = unsafe { std::mem::zeroed() };
+        // SAFETY: the table is live and the v1_4 union member is the versioned
+        // prefix jni-sys expects callers to populate.
         let slots = unsafe { &mut table.v1_4 };
         slots.DestroyJavaVM = destroy_vm;
         slots.AttachCurrentThread = attach_current_thread;
@@ -559,8 +566,7 @@ pub unsafe extern "C" fn roblox_jnivm_new_string_array(
 }
 
 /// Invoke the engine's native flag initializer with JNI handles owned by the
-/// Rust VM. The runtime's C++ compatibility bridge has a separate object
-/// table, so its JNIEnv and jclass cannot be mixed with this String[] handle.
+/// Rust VM.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roblox_jnivm_call_native_flags(
     function: *mut c_void,
@@ -577,6 +583,7 @@ pub unsafe extern "C" fn roblox_jnivm_call_native_flags(
     };
     // Build both the Java array and receiver class in this VM. The function
     // pointer is the mapped engine export and remains live for the process.
+    // SAFETY: the null/count checks above validate the input array contract.
     let array = unsafe { roblox_jnivm_new_string_array(values, count) };
     if array.is_null() {
         return -3;
@@ -654,6 +661,7 @@ unsafe extern "system" fn get_version(_env: *mut jni::JNIEnv) -> jni::jint {
 }
 
 unsafe extern "system" fn find_class(_env: *mut jni::JNIEnv, name: *const c_char) -> jni::jclass {
+    // SAFETY: JNI passes a NUL-terminated class name or null.
     let (Some(vm), Some(name)) = (vm(), unsafe { c_string(name) }) else {
         return ptr::null_mut();
     };
@@ -740,6 +748,8 @@ unsafe fn resolve_method(
     signature: *const c_char,
     is_static: bool,
 ) -> jni::jmethodID {
+    // SAFETY: JNI method lookup passes NUL-terminated name and signature
+    // strings or null.
     let (Some(vm), Some(name), Some(signature)) = (vm(), unsafe { c_string(name) }, unsafe {
         c_string(signature)
     }) else {
@@ -811,6 +821,8 @@ unsafe fn resolve_field(
     signature: *const c_char,
     is_static: bool,
 ) -> jni::jfieldID {
+    // SAFETY: JNI field lookup passes NUL-terminated name and signature
+    // strings or null.
     let (Some(vm), Some(name), Some(signature)) = (vm(), unsafe { c_string(name) }, unsafe {
         c_string(signature)
     }) else {
@@ -851,6 +863,8 @@ unsafe extern "system" fn register_natives(
     // SAFETY: JNI specifies `methods` as an array of `count` entries.
     let methods = unsafe { std::slice::from_raw_parts(methods, count as usize) };
     for method in methods {
+        // SAFETY: JNI requires each JNINativeMethod name and signature to be a
+        // NUL-terminated string (or null, which c_string maps to None).
         let (Some(name), Some(signature)) = (unsafe { c_string(method.name) }, unsafe {
             c_string(method.signature)
         }) else {
@@ -883,9 +897,8 @@ unsafe extern "system" fn new_local_ref(
     match vm.clone_local_ref(&env, object as usize as u64) {
         Ok(reference) => reference.0 as usize as jni::jobject,
         Err(error) => {
-            // Native hook objects can belong to libjnivm's separate VM.
-            if unsafe { roblox_jni_compat_reference_kind(object) } != 0 {
-                return unsafe { roblox_jni_compat_new_local_ref(object) };
+            if error == crate::JniError::ClearedWeakReference {
+                return ptr::null_mut();
             }
             eprintln!("[jnivm] NewLocalRef failed: {error}");
             ptr::null_mut()
@@ -906,10 +919,6 @@ unsafe extern "system" fn push_local_frame(
     if vm.push_local_frame(&env, capacity).is_err() {
         return jni::JNI_ERR;
     }
-    if unsafe { roblox_jni_compat_push_local_frame(capacity) } != jni::JNI_OK {
-        let _ = vm.pop_local_frame(&env, None);
-        return jni::JNI_ERR;
-    }
     jni::JNI_OK
 }
 
@@ -923,20 +932,9 @@ unsafe extern "system" fn pop_local_frame(
     let Some(env) = env_token(vm, env) else {
         return result;
     };
-    let result_is_compat =
-        !result.is_null() && unsafe { roblox_jni_compat_reference_kind(result) } != 0;
-    let compat_result = if result_is_compat {
-        result
-    } else {
-        ptr::null_mut()
-    };
-    let compat_result = unsafe { roblox_jni_compat_pop_local_frame(compat_result) };
-    let res_id =
-        (!result.is_null() && !result_is_compat).then_some(crate::ObjectId(result as usize as u64));
+    let res_id = (!result.is_null()).then_some(crate::ObjectId(result as usize as u64));
     match vm.pop_local_frame(&env, res_id) {
-        Ok(Some(_)) if result_is_compat => compat_result,
         Ok(Some(id)) => id.0 as usize as jni::jobject,
-        Ok(None) if result_is_compat => compat_result,
         Ok(None) => ptr::null_mut(),
         Err(_) => result,
     }
@@ -955,11 +953,7 @@ unsafe extern "system" fn delete_local_ref(env: *mut jni::JNIEnv, object: jni::j
     };
     let id = crate::ObjectId(object as usize as u64);
     if let Err(error) = vm.delete_local_ref(&env, id) {
-        if unsafe { roblox_jni_compat_reference_kind(object) } == 1 {
-            unsafe { roblox_jni_compat_delete_local_ref(object) };
-        } else {
-            eprintln!("[jnivm] DeleteLocalRef failed: {error}");
-        }
+        eprintln!("[jnivm] DeleteLocalRef failed: {error}");
     }
 }
 
@@ -980,13 +974,12 @@ unsafe extern "system" fn new_global_ref(
         return ptr::null_mut();
     };
     let id = crate::ObjectId(object as usize as u64);
+    if vm.is_cleared_weak_ref(id) {
+        return ptr::null_mut();
+    }
     match vm.new_global_ref(&env, id) {
         Ok(reference) => reference.0 as usize as jni::jobject,
         Err(error) => {
-            // Keep C++ objects alive through their owning VM's Global wrapper.
-            if unsafe { roblox_jni_compat_reference_kind(object) } != 0 {
-                return unsafe { roblox_jni_compat_new_global_ref(object) };
-            }
             let class = vm
                 .object_class_name(id.0)
                 .unwrap_or_else(|| "<unknown>".into());
@@ -996,6 +989,45 @@ unsafe extern "system" fn new_global_ref(
             );
             ptr::null_mut()
         }
+    }
+}
+
+unsafe extern "system" fn new_weak_global_ref(
+    env: *mut jni::JNIEnv,
+    object: jni::jobject,
+) -> jni::jweak {
+    if object.is_null() {
+        return ptr::null_mut();
+    }
+    let Some(vm) = vm() else {
+        return ptr::null_mut();
+    };
+    if vm.class_name(ClassId(object as usize as u64)).is_some() {
+        return object;
+    }
+    let Some(env) = env_token(vm, env) else {
+        return ptr::null_mut();
+    };
+    let id = crate::ObjectId(object as usize as u64);
+    match vm.new_weak_global_ref(&env, id) {
+        Ok(reference) => reference.0 as usize as jni::jweak,
+        Err(error) => {
+            eprintln!("[jnivm] NewWeakGlobalRef failed: {error}");
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "system" fn delete_weak_global_ref(_env: *mut jni::JNIEnv, object: jni::jweak) {
+    if object.is_null() {
+        return;
+    }
+    let Some(vm) = vm() else { return };
+    if vm.class_name(ClassId(object as usize as u64)).is_some() {
+        return;
+    }
+    if let Err(error) = vm.delete_weak_global_ref(crate::ObjectId(object as usize as u64)) {
+        eprintln!("[jnivm] DeleteWeakGlobalRef failed: {error}");
     }
 }
 
@@ -1009,11 +1041,7 @@ unsafe extern "system" fn delete_global_ref(_env: *mut jni::JNIEnv, object: jni:
         }
         let id = crate::ObjectId(object as usize as u64);
         if let Err(error) = vm.delete_global_ref(id) {
-            if unsafe { roblox_jni_compat_reference_kind(object) } == 2 {
-                unsafe { roblox_jni_compat_delete_global_ref(object) };
-            } else {
-                eprintln!("[jnivm] DeleteGlobalRef failed: {error}");
-            }
+            eprintln!("[jnivm] DeleteGlobalRef failed: {error}");
         }
     }
 }
@@ -1026,36 +1054,55 @@ unsafe extern "system" fn is_same_object(
     if left == right {
         return jni::JNI_TRUE;
     }
-    if left.is_null() || right.is_null() {
-        return jni::JNI_FALSE;
-    }
     let Some(vm) = vm() else {
         return jni::JNI_FALSE;
     };
+    if left.is_null() || right.is_null() {
+        let reference = if left.is_null() { right } else { left };
+        return vm
+            .is_cleared_weak_ref(crate::ObjectId(reference as usize as u64))
+            .then_some(jni::JNI_TRUE)
+            .unwrap_or(jni::JNI_FALSE);
+    }
     let left_raw = left as usize as u64;
     let right_raw = right as usize as u64;
     let left_is_class = vm.class_name(ClassId(left_raw)).is_some();
     let right_is_class = vm.class_name(ClassId(right_raw)).is_some();
     if left_is_class || right_is_class {
-        // Class handles are Rust VM IDs, not JNI object references accepted by
-        // the companion C++ VM.
+        // Class handles are Rust VM IDs, not JNI object references.
         return (left_is_class && right_is_class && left_raw == right_raw) as jni::jboolean;
-    }
-    if vm.same_object(
-        crate::ObjectId::from_raw(left_raw),
-        crate::ObjectId::from_raw(right_raw),
-    ) {
-        return jni::JNI_TRUE;
     }
     if vm.same_object(crate::ObjectId(left_raw), crate::ObjectId(right_raw)) {
         return jni::JNI_TRUE;
     }
-    let left_compat = unsafe { roblox_jni_compat_reference_kind(left) } != 0;
-    let right_compat = unsafe { roblox_jni_compat_reference_kind(right) } != 0;
-    if left_compat && right_compat {
-        return unsafe { roblox_jni_compat_is_same_object(left, right) };
-    }
     jni::JNI_FALSE
+}
+
+unsafe extern "system" fn get_object_ref_type(
+    env: *mut jni::JNIEnv,
+    object: jni::jobject,
+) -> jni::jobjectRefType {
+    if object.is_null() {
+        return jni::jobjectRefType::JNIInvalidRefType;
+    }
+    let Some(vm) = vm() else {
+        return jni::jobjectRefType::JNIInvalidRefType;
+    };
+    let id = crate::ObjectId(object as usize as u64);
+    if vm.is_weak_global_ref(id) {
+        return jni::jobjectRefType::JNIWeakGlobalRefType;
+    }
+    if vm.class_name(ClassId(id.0)).is_some() || vm.is_global_ref(id) {
+        return jni::jobjectRefType::JNIGlobalRefType;
+    }
+    let Some(env) = env_token(vm, env) else {
+        return jni::jobjectRefType::JNIInvalidRefType;
+    };
+    if vm.is_local_ref(&env, id) {
+        jni::jobjectRefType::JNILocalRefType
+    } else {
+        jni::jobjectRefType::JNIInvalidRefType
+    }
 }
 
 unsafe extern "system" fn exception_check(_env: *mut jni::JNIEnv) -> jni::jboolean {
@@ -1063,10 +1110,11 @@ unsafe extern "system" fn exception_check(_env: *mut jni::JNIEnv) -> jni::jboole
         return jni::JNI_FALSE;
     };
     let env = attached_thread_env(vm);
-    vm.pending_exception(&env)
-        .is_some()
-        .then_some(jni::JNI_TRUE)
-        .unwrap_or(jni::JNI_FALSE)
+    if vm.pending_exception(&env).is_some() {
+        jni::JNI_TRUE
+    } else {
+        jni::JNI_FALSE
+    }
 }
 
 unsafe extern "system" fn exception_occurred(_env: *mut jni::JNIEnv) -> jni::jthrowable {
@@ -1143,6 +1191,7 @@ unsafe extern "system" fn throw_new(
     let env = attached_thread_env(vm);
     // A null message pointer is valid JNI: it throws without a detail
     // message, mirroring `new Exception((String) null)`.
+    // SAFETY: JNI passes a NUL-terminated message string or null.
     let message = unsafe { c_string(message) };
     match vm.throw_new(&env, ClassId(class as usize as u64), message.as_deref()) {
         Ok(_) => 0,

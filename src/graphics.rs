@@ -18,8 +18,8 @@ const EGL_SUCCESS: c_int = 0x3000;
 const EGL_BAD_PARAMETER: c_int = 0x300C;
 const EGL_EXTENSIONS: c_int = 0x3055;
 static OPENGL_SHADER_TYPES: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
-static OPENGL_SHADER_REPLACEMENTS: OnceLock<RwLock<HashMap<String, (u32, Vec<u8>)>>> =
-    OnceLock::new();
+type ShaderReplacements = RwLock<HashMap<String, (u32, Vec<u8>)>>;
+static OPENGL_SHADER_REPLACEMENTS: OnceLock<ShaderReplacements> = OnceLock::new();
 
 pub use roblox_android::native_window::{HostSurface, SurfaceError};
 
@@ -486,41 +486,43 @@ extern "system" fn gl_shader_source(
     // SAFETY: this host symbol has the GLES glShaderSource signature.
     let function: Function = unsafe { std::mem::transmute(address) };
     let capture_enabled = roblox_graphics_vulkan::shader_capture_enabled();
-    if capture_enabled
+    if (capture_enabled
         || !OPENGL_SHADER_REPLACEMENTS
             .get_or_init(|| RwLock::new(HashMap::new()))
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_empty()
+            .is_empty())
+        // SAFETY: `count`, `strings` and `lengths` are the caller's GLES
+        // `glShaderSource` arguments; the collected string is copied out and
+        // no caller pointers are retained.
+        && let Some(source) = unsafe { collect_gl_shader_source(count, strings, lengths) }
     {
-        if let Some(source) = unsafe { collect_gl_shader_source(count, strings, lengths) } {
-            let shader_type = OPENGL_SHADER_TYPES
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .ok()
-                .and_then(|types| types.get(&shader).copied())
-                .unwrap_or(0);
-            if capture_enabled {
-                roblox_graphics_vulkan::capture_gl_shader_source(shader, shader_type, &source);
-            }
-            let digest = source_digest(&source);
-            let replacement = OPENGL_SHADER_REPLACEMENTS
-                .get_or_init(|| RwLock::new(HashMap::new()))
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&digest)
-                .filter(|(stage, _)| *stage == shader_type)
-                .map(|(_, bytes)| bytes.clone());
-            if let Some(replacement) = replacement {
-                let Ok(length) = c_int::try_from(replacement.len()) else {
-                    function(shader, count, strings, lengths);
-                    return;
-                };
-                let pointer = replacement.as_ptr().cast::<std::ffi::c_char>();
-                function(shader, 1, &pointer, &length);
-                eprintln!("[graphics] substituted OpenGL shader source {digest}");
+        let shader_type = OPENGL_SHADER_TYPES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|types| types.get(&shader).copied())
+            .unwrap_or(0);
+        if capture_enabled {
+            roblox_graphics_vulkan::capture_gl_shader_source(shader, shader_type, &source);
+        }
+        let digest = source_digest(&source);
+        let replacement = OPENGL_SHADER_REPLACEMENTS
+            .get_or_init(|| RwLock::new(HashMap::new()))
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&digest)
+            .filter(|(stage, _)| *stage == shader_type)
+            .map(|(_, bytes)| bytes.clone());
+        if let Some(replacement) = replacement {
+            let Ok(length) = c_int::try_from(replacement.len()) else {
+                function(shader, count, strings, lengths);
                 return;
-            }
+            };
+            let pointer = replacement.as_ptr().cast::<std::ffi::c_char>();
+            function(shader, 1, &pointer, &length);
+            eprintln!("[graphics] substituted OpenGL shader source {digest}");
+            return;
         }
     }
     function(shader, count, strings, lengths);

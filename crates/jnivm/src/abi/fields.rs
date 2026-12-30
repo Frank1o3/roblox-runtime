@@ -5,7 +5,7 @@ fn field_receiver(object: jni::jobject) -> Option<crate::ObjectId> {
 }
 
 fn read_field(field: jni::jfieldID, receiver: Option<crate::ObjectId>) -> Option<JniValue> {
-    let Some(vm) = vm() else { return None };
+    let vm = vm()?;
     let field = crate::FieldId(field as usize as u64);
     if vm.field_value_is_set(field, receiver) {
         return match vm.field_value(field, receiver) {
@@ -32,7 +32,6 @@ fn write_field(field: jni::jfieldID, receiver: Option<crate::ObjectId>, value: J
         value.clone(),
     ) {
         eprintln!("[jnivm] unimplemented field access: {error}");
-        return;
     }
 }
 

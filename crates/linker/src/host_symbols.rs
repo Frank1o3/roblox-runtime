@@ -24,8 +24,8 @@ pub fn runtime_symbol(symbol: &str) -> Option<*mut c_void> {
 /// Handles stay open because callers may retain addresses in guest symbol tables.
 pub fn host_symbol(library: &str, symbol: &str) -> Option<*mut c_void> {
     static LIBRARIES: OnceLock<Mutex<BTreeMap<String, usize>>> = OnceLock::new();
-    static SYMBOLS: OnceLock<RwLock<BTreeMap<String, BTreeMap<String, Option<usize>>>>> =
-        OnceLock::new();
+    type SymbolCache = RwLock<BTreeMap<String, BTreeMap<String, Option<usize>>>>;
+    static SYMBOLS: OnceLock<SymbolCache> = OnceLock::new();
     let symbols = SYMBOLS.get_or_init(|| RwLock::new(BTreeMap::new()));
     if let Some(address) = symbols
         .read()

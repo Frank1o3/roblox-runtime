@@ -14,8 +14,8 @@ client files, data/cache locations, settings, Fast Flags and the host window.
 
 The release build has been manually observed loading and running an experience
 through `rusty-blox` (details and limits below). The runtime still compiles
-project-owned C++ compatibility code for ABI symbols, Java hooks, audio, and a
-companion JNI VM. It is not yet a Rust-only implementation.
+project-owned C++ compatibility code for ABI symbols, logging, audio, and narrow
+JNI host-ABI helpers. It is not yet a Rust-only implementation.
 
 The runtime is designed as an embeddable component rather than a standalone
 launcher. It does not download or discover Roblox builds itself; the embedding
@@ -68,11 +68,10 @@ the available log does not establish whether those messages are related to the
 shutdown crash. Clean shutdown remains unverified and should be treated as a
 known runtime limitation.
 
-The active engine loader is the Rust ELF mapper in `crates/linker`. The primary
-JavaVM, Rust hooks, and `JNI_OnLoad` path use `crates/jnivm`, while the native
-compatibility bridge still creates a companion VM and owns many Android,
-GameActivity, service, and audio hooks. The two VM paths have not yet been
-consolidated.
+The active engine loader is the Rust ELF mapper in `crates/linker`. The
+`crates/jnivm` crate owns the process JavaVM, and the Rust hooks and GameActivity
+callbacks in `crates/jni-bridge` run against that single VM. Native C++ remains
+for audio and ABI/logging compatibility targets and narrow JNI host-ABI helpers.
 
 ## Architecture
 
@@ -127,10 +126,12 @@ implementations, selected host libraries, or explicit compatibility stubs.
 The `jni` crate provides the JNI and GameActivity bridge used by the Roblox
 client.
 
-The `jnivm` crate owns the JavaVM used by the runtime startup and `JNI_OnLoad`
-path. The native bridge still builds and runs a companion libjnivm VM for
-unported hooks and callback drivers; hook registration and object state are
-therefore not yet single-VM end to end.
+The `jnivm` crate owns the process JavaVM, class/object state, and the
+`JNI_OnLoad` path. `roblox-jni-bridge` implements Roblox Android hooks and
+GameActivity callbacks against that VM. Only narrow host-ABI helpers remain in
+C++ (`va_list` argument decoding, typed exception boundaries around direct
+native calls, and legacy stdio); the former companion libjnivm VM has been
+removed.
 
 ### Graphics
 
@@ -202,11 +203,9 @@ Requirements for the current build (the Rust-only target is not complete):
 - recent stable Rust
 - Clang/Clang++
 - CMake
-- initialized Git submodules, including `third_party/libjnivm`
 
-Initialize the native dependencies and check the workspace:
+Check the workspace:
 
-    git submodule update --init --recursive
     cargo check --workspace
 
 For a release build:

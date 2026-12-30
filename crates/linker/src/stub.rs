@@ -17,6 +17,7 @@ macro_rules! eprintln {
 
 extern "C" fn generic_unimplemented_function(name_ptr: *const c_char) -> u64 {
     if !name_ptr.is_null() {
+        // SAFETY: generated stubs pass a leaked, NUL-terminated C string.
         let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
         eprintln!("[linker] unimplemented function call: {name}");
     } else {
@@ -31,7 +32,11 @@ struct TrampolinePool {
     capacity: usize,
 }
 
+// SAFETY: `TrampolinePool` is only accessed under the `POOL` mutex, and the
+// raw pointer owns an anonymous mapping for the process lifetime.
 unsafe impl Send for TrampolinePool {}
+// SAFETY: all access to the pool's raw pointer happens while holding the
+// `POOL` mutex, so sharing the pool between threads is synchronized.
 unsafe impl Sync for TrampolinePool {}
 
 static POOL: Mutex<Option<TrampolinePool>> = Mutex::new(None);
@@ -67,6 +72,8 @@ pub fn get_or_create_function_stub(name: &str) -> usize {
     let mut pool_guard = POOL.lock().unwrap();
     let pool = pool_guard.get_or_insert_with(|| {
         let page_size = 4096;
+        // SAFETY: requesting a fresh private executable one-page mapping with
+        // no address or file constraints.
         let ptr = unsafe {
             mmap_anonymous(
                 std::ptr::null_mut(),
@@ -85,6 +92,8 @@ pub fn get_or_create_function_stub(name: &str) -> usize {
 
     if pool.offset + code.len() > pool.capacity {
         let page_size = 4096;
+        // SAFETY: requesting a fresh private executable one-page mapping with
+        // no address or file constraints.
         let ptr = unsafe {
             mmap_anonymous(
                 std::ptr::null_mut(),
@@ -99,7 +108,11 @@ pub fn get_or_create_function_stub(name: &str) -> usize {
         pool.capacity = page_size;
     }
 
+    // SAFETY: the capacity check above guarantees `pool.offset + code.len()`
+    // lies within the live executable mapping.
     let stub_addr = unsafe { pool.current_page.add(pool.offset) } as usize;
+    // SAFETY: `stub_addr` is inside the writable executable mapping with room
+    // for `code.len()` bytes, and the source buffer is valid for that length.
     unsafe {
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub_addr as *mut u8, code.len());
     }

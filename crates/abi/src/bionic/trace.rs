@@ -34,6 +34,7 @@ fn log(args: std::fmt::Arguments<'_>) {
         // The thread id is not decoration. Roblox runs this work on twenty-odd
         // threads, and a single interleaved sequence invites reading two
         // unrelated calls as cause and effect.
+        // SAFETY: `gettid` takes no arguments and has no preconditions.
         let tid = unsafe { libc_gettid() };
         eprintln!("[{n:>6}] tid={tid} {args}");
     }
@@ -75,9 +76,14 @@ type c_ulong = u64;
 extern "C" fn t_open64(path: *const c_char, flags: c_int, mode: u32) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let fd = unsafe { open64(path, flags, mode) };
-    log(format_args!("open64({:?}, {flags:#x}) = {fd}", unsafe {
-        s(path)
-    }));
+    // SAFETY: `s` accepts a null pointer or a NUL-terminated path; `path`
+    // is the caller's path argument forwarded to libc.
+    log(format_args!(
+        "open64({:?}, {flags:#x}) = {fd}",
+        // SAFETY: `s` accepts a null pointer or a NUL-terminated path; `path`
+        // is the caller's path argument forwarded to libc.
+        unsafe { s(path) }
+    ));
     fd
 }
 
@@ -86,6 +92,8 @@ extern "C" fn t_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u3
     let fd = unsafe { openat(dirfd, path, flags, mode) };
     log(format_args!(
         "openat({dirfd}, {:?}, {flags:#x}) = {fd}",
+        // SAFETY: `s` accepts a null pointer or a NUL-terminated path; `path`
+        // is the caller's path argument forwarded to libc.
         unsafe { s(path) }
     ));
     fd
@@ -94,9 +102,12 @@ extern "C" fn t_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: u3
 extern "C" fn t_access(path: *const c_char, mode: c_int) -> c_int {
     // SAFETY: forwarding the caller's own arguments.
     let rc = unsafe { access(path, mode) };
-    log(format_args!("access({:?}, {mode}) = {rc}", unsafe {
-        s(path)
-    }));
+    log(format_args!(
+        "access({:?}, {mode}) = {rc}",
+        // SAFETY: `s` accepts a null pointer or a NUL-terminated path; `path`
+        // is the caller's path argument forwarded to libc.
+        unsafe { s(path) }
+    ));
     rc
 }
 
@@ -105,7 +116,9 @@ extern "C" fn t_getenv(name: *const c_char) -> *mut c_char {
     let v = unsafe { getenv(name) };
     log(format_args!(
         "getenv({:?}) = {:?}",
+        // SAFETY: `s` accepts a null pointer or a NUL-terminated string.
         unsafe { s(name) },
+        // SAFETY: `s` accepts a null pointer or a NUL-terminated string.
         unsafe { s(v) }
     ));
     v

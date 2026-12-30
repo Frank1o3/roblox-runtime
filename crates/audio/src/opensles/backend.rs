@@ -32,7 +32,8 @@ pub trait OpenSlCapture: Send {
 /// an open here is a policy answer (another capture is live), never a device
 /// error to retry around.
 pub trait CaptureOpener: Send + Sync {
-    fn open(&self, rate_hz: u32, channels: u16) -> Result<Box<dyn OpenSlCapture>, CaptureOpenError>;
+    fn open(&self, rate_hz: u32, channels: u16)
+    -> Result<Box<dyn OpenSlCapture>, CaptureOpenError>;
 }
 
 /// Opens output streams. Real implementation: the host backend selector.
@@ -104,7 +105,11 @@ impl OpenSlCapture for RealCapture {
 struct RealCaptureOpener;
 
 impl CaptureOpener for RealCaptureOpener {
-    fn open(&self, rate_hz: u32, channels: u16) -> Result<Box<dyn OpenSlCapture>, CaptureOpenError> {
+    fn open(
+        &self,
+        rate_hz: u32,
+        channels: u16,
+    ) -> Result<Box<dyn OpenSlCapture>, CaptureOpenError> {
         let stream = CaptureStream::open(
             "",
             CaptureRequest {

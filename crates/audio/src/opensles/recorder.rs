@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::backend::{capture_opener, OpenSlCapture};
+use super::backend::{OpenSlCapture, capture_opener};
 use super::log_opensl;
 use crate::logline::Priority;
 use crate::types::*;
@@ -152,7 +152,8 @@ impl RecorderShared {
     /// realized recorder and the microphone stays shut until it asks to
     /// record.
     pub fn realize(&self) -> SLresult {
-        self.state.store(SL_OBJECT_STATE_REALIZED, Ordering::Release);
+        self.state
+            .store(SL_OBJECT_STATE_REALIZED, Ordering::Release);
         SL_RESULT_SUCCESS
     }
 
@@ -193,8 +194,10 @@ impl RecorderShared {
     /// the object alive until the loop exits.
     pub fn destroy(self: Arc<Self>) -> SLresult {
         self.stop_capture();
-        self.record_state.store(SL_RECORDSTATE_STOPPED, Ordering::Release);
-        self.state.store(SL_OBJECT_STATE_UNREALIZED, Ordering::Release);
+        self.record_state
+            .store(SL_RECORDSTATE_STOPPED, Ordering::Release);
+        self.state
+            .store(SL_OBJECT_STATE_UNREALIZED, Ordering::Release);
         super::remove_recorder(Arc::as_ptr(&self) as usize);
         if self.on_pump_thread() {
             // The pump is still on the stack below us; its own Arc keeps
@@ -272,7 +275,11 @@ impl RecorderShared {
 
     /// Accepted; see the player side for why interest in an event that
     /// structurally never occurs is not a promise it will fire.
-    pub fn register_record_callback(&self, _callback: *mut c_void, _context: *mut c_void) -> SLresult {
+    pub fn register_record_callback(
+        &self,
+        _callback: *mut c_void,
+        _context: *mut c_void,
+    ) -> SLresult {
         SL_RESULT_SUCCESS
     }
 
@@ -340,7 +347,11 @@ impl RecorderShared {
         if inner.pending.len() >= self.num_buffers as usize {
             return SL_RESULT_BUFFER_INSUFFICIENT;
         }
-        inner.pending.push_back(RecordBuffer { data, size, filled: 0 });
+        inner.pending.push_back(RecordBuffer {
+            data,
+            size,
+            filled: 0,
+        });
         inner.enqueued_index += 1;
         SL_RESULT_SUCCESS
     }
@@ -490,7 +501,9 @@ fn run_pump(shared: Arc<RecorderShared>) {
                 inner.pending.pop_front();
             }
             // A partial frame is not a frame recorded; whole frames only.
-            inner.frames_recorded += (got as u32).checked_div(shared.bytes_per_frame).unwrap_or(0) as u64;
+            inner.frames_recorded += (got as u32)
+                .checked_div(shared.bytes_per_frame)
+                .unwrap_or(0) as u64;
             callback = inner.callback;
             context = inner.context;
         }

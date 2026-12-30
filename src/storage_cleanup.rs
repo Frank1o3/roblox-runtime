@@ -127,7 +127,7 @@ fn retain_newest_matching(
 
     // Newest first. Ties are stable enough for retention; every candidate is
     // generated data and the policy only removes files beyond the count limit.
-    files.sort_by(|left, right| right.0.cmp(&left.0));
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
     for (_, path) in files.into_iter().skip(keep) {
         match fs::remove_file(path) {
             Ok(()) => *removed += 1,

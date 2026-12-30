@@ -79,10 +79,9 @@ impl std::fmt::Debug for Jar {
 /// `JNICookieProtocol.updateOnSetCookieHandler` — hand the engine an object
 /// to call when a response carries `Set-Cookie`.
 ///
-/// `sink` receives the *host* the cookies came from, never the cookies. See
-/// `crates/native-sys/native/cookies.cpp` for why that split is where it is: the host is
-/// extracted before anything else reads the URL, because the query string
-/// of a Roblox URL can carry a one-time authentication ticket.
+/// `sink` receives the *host* the cookies came from, never the cookies. The host
+/// is extracted before anything else reads the URL, because the query string of
+/// a Roblox URL can carry a one-time authentication ticket.
 ///
 /// # Safety
 ///
@@ -140,10 +139,10 @@ pub unsafe fn cookies_register_handler(
         if let Some(vm) = jnivm::process_vm() {
             let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(handler as usize as u64));
         }
-    } else if let Some(old) = previous {
-        if let Some(vm) = jnivm::process_vm() {
-            let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(old as u64));
-        }
+    } else if let Some(old) = previous
+        && let Some(vm) = jnivm::process_vm()
+    {
+        let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(old as u64));
     }
     result
 }

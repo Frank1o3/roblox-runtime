@@ -1,4 +1,3 @@
-
 /// Install what `GameActivity.bootstrapTheApp()` runs.
 ///
 /// The engine calls that method from inside `initializeNativeCode` and reads
@@ -50,9 +49,8 @@ pub fn start(handle: i64, width: i32, height: i32, format: i32) -> Result<(), St
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    let native = |name: &str| {
-        jnivm::registered_native("com/google/androidgamesdk/GameActivity", name)
-    };
+    let native =
+        |name: &str| jnivm::registered_native("com/google/androidgamesdk/GameActivity", name);
     let mut error = [0u8; 512];
 
     if !skip_state {
@@ -76,8 +74,8 @@ pub fn start(handle: i64, width: i32, height: i32, format: i32) -> Result<(), St
     }
 
     if !skip_surface {
-        let created =
-            native("onSurfaceCreatedNative").ok_or("onSurfaceCreatedNative was never registered")?;
+        let created = native("onSurfaceCreatedNative")
+            .ok_or("onSurfaceCreatedNative was never registered")?;
         // SAFETY: registered (JLandroid/view/Surface;)V native with live Rust refs.
         let rc = unsafe {
             roblox_jni_invoke_long_object(
@@ -131,35 +129,22 @@ pub fn start(handle: i64, width: i32, height: i32, format: i32) -> Result<(), St
         }
     }
 
-    if !skip_focus {
-        if let Some(focus) = native("onWindowFocusChangedNative") {
-            // SAFETY: registered (JZ)V native.
-            let rc = unsafe {
-                roblox_jni_invoke_long_bool(
-                    focus,
-                    env,
-                    activity,
-                    handle,
-                    1,
-                    error.as_mut_ptr() as *mut c_char,
-                    error.len(),
-                )
-            };
-            checked_native_call(rc, &error)?;
-        }
+    if !skip_focus && let Some(focus) = native("onWindowFocusChangedNative") {
+        // SAFETY: registered (JZ)V native.
+        let rc = unsafe {
+            roblox_jni_invoke_long_bool(
+                focus,
+                env,
+                activity,
+                handle,
+                1,
+                error.as_mut_ptr() as *mut c_char,
+                error.len(),
+            )
+        };
+        checked_native_call(rc, &error)?;
     }
     Ok(())
-}
-
-unsafe extern "C" {
-    fn roblox_set_init_params(
-        f: *mut c_void,
-        assets: *const c_char,
-        width: c_int,
-        height: c_int,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
 }
 
 /// `MainGameActivity.nativeAppBridgeSetInitParams` — where the service lives,
@@ -491,9 +476,8 @@ pub unsafe fn pass_supported_refresh_rates(
 
 /// A static, zero-argument native returning `String`.
 ///
-/// `JNILinkingProtocol`'s message and field names are read this way — see
-/// `crates/native-sys/native/deeplink.cpp`. Purely a read of a constant the engine already
-/// holds; nothing is passed in.
+/// `JNILinkingProtocol`'s message and field names are read this way. Purely a
+/// read of a constant the engine already holds; nothing is passed in.
 ///
 /// # Safety
 ///

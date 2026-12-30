@@ -8,46 +8,48 @@
 //! specific failure. `RBX_RUNTIME_STUB_TRACE=1` prints first-hit symbol names
 //! directly to stderr even when the selected log level would hide them.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/generated_stubs.rs"));
 
 struct Hits {
-    /// Call count per symbol index.
-    counts: Vec<u32>,
+    /// Per-symbol atomics keep repeated stubs off a shared hot-path lock.
+    counts: Vec<AtomicU32>,
     /// Symbol indices in first-hit order.
-    order: Vec<usize>,
+    order: Mutex<Vec<usize>>,
 }
 
-static HITS: Mutex<Option<Hits>> = Mutex::new(None);
+static HITS: OnceLock<Hits> = OnceLock::new();
+static ABORT_ON_HIT: OnceLock<bool> = OnceLock::new();
+static QUIET: OnceLock<bool> = OnceLock::new();
+static TRACE_HITS: OnceLock<bool> = OnceLock::new();
 
 fn abort_on_hit() -> bool {
-    std::env::var_os("RBX_RUNTIME_STUB_ABORT").is_some()
+    *ABORT_ON_HIT.get_or_init(|| std::env::var_os("RBX_RUNTIME_STUB_ABORT").is_some())
 }
 
 fn quiet() -> bool {
-    std::env::var_os("RBX_RUNTIME_STUB_QUIET").is_some()
+    *QUIET.get_or_init(|| std::env::var_os("RBX_RUNTIME_STUB_QUIET").is_some())
 }
 
 fn trace_hits() -> bool {
-    std::env::var_os("RBX_RUNTIME_STUB_TRACE").is_some()
+    *TRACE_HITS.get_or_init(|| std::env::var_os("RBX_RUNTIME_STUB_TRACE").is_some())
 }
 
 /// Called by every generated stub.
 pub fn hit(index: usize) -> i64 {
-    let first = {
-        let mut guard = HITS.lock().unwrap_or_else(|e| e.into_inner());
-        let hits = guard.get_or_insert_with(|| Hits {
-            counts: vec![0; SYMBOLS.len()],
-            order: Vec::new(),
-        });
-        let first = hits.counts[index] == 0;
-        hits.counts[index] += 1;
-        if first {
-            hits.order.push(index);
-        }
-        first
-    };
+    let hits = HITS.get_or_init(|| Hits {
+        counts: (0..SYMBOLS.len()).map(|_| AtomicU32::new(0)).collect(),
+        order: Mutex::new(Vec::new()),
+    });
+    let first = hits.counts[index].fetch_add(1, Ordering::Relaxed) == 0;
+    if first {
+        hits.order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(index);
+    }
 
     // Once per symbol into the central register, so the end-of-run report can
     // put libc stubs beside the JNI and framework gaps rather than in a table of
@@ -138,6 +140,7 @@ fn fatal(symbol: &str, why: &str) -> ! {
     // initialisers registered atexit handlers that expect a live Android
     // process, and running them here would replace this message with the crash
     // it exists to prevent.
+    // SAFETY: `_exit` terminates the process immediately and has no preconditions.
     unsafe { libc_exit(1) }
 }
 
@@ -171,14 +174,18 @@ fn answering_correctly(symbol: &str) -> bool {
 }
 
 pub fn report() {
-    let guard = HITS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(hits) = guard.as_ref() else {
+    let Some(hits) = HITS.get() else {
         eprintln!("\n=== no stubs were called ===");
         return;
     };
 
-    let mut called: Vec<(usize, u32)> = hits.order.iter().map(|&i| (i, hits.counts[i])).collect();
-    called.sort_by(|a, b| b.1.cmp(&a.1));
+    let order = hits.order.lock().unwrap_or_else(|e| e.into_inner());
+    let mut called: Vec<(usize, u32)> = order
+        .iter()
+        .map(|&i| (i, hits.counts[i].load(Ordering::Relaxed)))
+        .collect();
+    drop(order);
+    called.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 
     eprintln!(
         "\n=== stubs called: {} distinct of {} ===",

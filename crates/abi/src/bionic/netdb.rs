@@ -161,6 +161,7 @@ unsafe extern "C" fn getaddrinfo_bionic(
         // SAFETY: a non-null result is writable by the function's C contract.
         unsafe { result.write(ptr::null_mut()) };
     }
+    // SAFETY: an all-zero `addrinfo` is a valid default hints value.
     let mut host_hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     if !hints.is_null() {
         // SAFETY: the C caller promises a readable bionic addrinfo hints struct.

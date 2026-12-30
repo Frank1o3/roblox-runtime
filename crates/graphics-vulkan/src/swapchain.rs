@@ -29,6 +29,8 @@ pub(crate) extern "system" fn get_surface_present_modes(
     else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    // SAFETY: the address was resolved from the host Vulkan loader for this
+    // exact command.
     let function: vk::PFN_vkGetPhysicalDeviceSurfacePresentModesKHR =
         unsafe { std::mem::transmute(address) };
 
@@ -89,6 +91,8 @@ fn is_nvidia_device(instance: vk::Instance, physical: vk::PhysicalDevice) -> boo
     let Some(address) = super::loader::host_proc(instance, c"vkGetPhysicalDeviceProperties") else {
         return false;
     };
+    // SAFETY: the address was resolved from the host Vulkan loader for
+    // vkGetPhysicalDeviceProperties.
     let function: vk::PFN_vkGetPhysicalDeviceProperties = unsafe { std::mem::transmute(address) };
     let mut properties = vk::PhysicalDeviceProperties::default();
     // SAFETY: the host address and output struct use Vulkan's declared ABI.
@@ -287,12 +291,10 @@ pub(crate) extern "system" fn create_swapchain(
             chosen_mode,
             vk::PresentModeKHR::MAILBOX | vk::PresentModeKHR::IMMEDIATE
         ) && image_count < 3
+            && let Some((_, max)) = image_count_limits(info.surface)
+            && (max == 0 || max >= 3)
         {
-            if let Some((_, max)) = image_count_limits(info.surface) {
-                if max == 0 || max >= 3 {
-                    image_count = 3;
-                }
-            }
+            image_count = 3;
         }
         rewritten.present_mode = chosen_mode;
         rewritten.min_image_count = image_count;
@@ -300,8 +302,7 @@ pub(crate) extern "system" fn create_swapchain(
     // SAFETY: `rewritten` preserves the caller's struct and only adjusts
     // supported image usage and optional presentation settings. Chained
     // pointers remain valid for this synchronous Vulkan call.
-    let result = unsafe { function(device, &rewritten, allocator, output) };
-    result
+    unsafe { function(device, &rewritten, allocator, output) }
 }
 
 /// Pace Vulkan presentation submissions independently of Roblox's FastFlag
@@ -315,10 +316,13 @@ pub(crate) extern "system" fn queue_present(
     if address == 0 {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
+    // SAFETY: the address was resolved from the host Vulkan loader for
+    // vkQueuePresentKHR.
     let function: vk::PFN_vkQueuePresentKHR = unsafe { std::mem::transmute(address) };
     if !present_info.is_null() {
         pace_present();
     }
+    // SAFETY: forward caller arguments and preserve the driver's result.
     unsafe { function(queue, present_info) }
 }
 
@@ -366,15 +370,15 @@ pub(crate) extern "system" fn get_surface_capabilities(
         unsafe { std::mem::transmute(address) };
     // SAFETY: forward caller arguments and preserve the driver's result.
     let result = unsafe { function(physical, surface, output) };
-    if result == vk::Result::SUCCESS && !output.is_null() {
-        if let Some(super::platform::Surface::Wayland { width, height, .. }) =
+    if result == vk::Result::SUCCESS
+        && !output.is_null()
+        && let Some(super::platform::Surface::Wayland { width, height, .. }) =
             super::platform::current_surface()
-        {
-            // SAFETY: successful Vulkan call filled the writable capabilities struct.
-            let caps = unsafe { &mut *output };
-            if caps.current_extent.width == u32::MAX {
-                caps.current_extent = vk::Extent2D { width, height };
-            }
+    {
+        // SAFETY: successful Vulkan call filled the writable capabilities struct.
+        let caps = unsafe { &mut *output };
+        if caps.current_extent.width == u32::MAX {
+            caps.current_extent = vk::Extent2D { width, height };
         }
     }
     result

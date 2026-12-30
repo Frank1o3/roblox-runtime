@@ -18,15 +18,14 @@ runtime and linker support x86-64 hosts only.
 
 Use a current stable Rust toolchain. The workspace uses Rust 2024 and builds
 native compatibility targets, so the development environment also requires
-Clang/Clang++, CMake, the Git submodules, and the Linux development packages
-needed by the enabled audio, graphics, and window-system backends.
+Clang/Clang++, CMake, and the Linux development packages needed by the enabled
+audio, graphics, and window-system backends.
 
-Clone or initialize the repository with its submodules:
+Clone the repository:
 
 ~~~sh
-git clone --recurse-submodules https://github.com/Frank1o3/roblox-runtime.git
+git clone https://github.com/Frank1o3/roblox-runtime.git
 cd roblox-runtime
-git submodule update --init --recursive
 ~~~
 
 ## Checks
@@ -75,8 +74,8 @@ execution. Do not describe the runtime as cross-architecture until the full
 loader and integration path are implemented and tested.
 
 The project still compiles C/C++ compatibility code. Do not remove CMake,
-Clang, native sources, or submodules based only on the presence of a Rust
-replacement. Verify build-graph references, runtime reachability, symbol
+Clang, native sources, or native dependencies based only on the presence of a
+Rust replacement. Verify build-graph references, runtime reachability, symbol
 ownership, and parity tests first.
 
 ## Pull requests

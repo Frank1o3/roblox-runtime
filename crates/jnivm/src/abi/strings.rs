@@ -79,6 +79,7 @@ unsafe extern "system" fn get_string_utf_chars(
         let pointer = empty.as_ptr();
         UTF8_BUFFERS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|p| p.into_inner()).insert(pointer as usize, empty);
         if !is_copy.is_null() {
+            // SAFETY: JNI marks the output flag writable when non-null.
             unsafe { *is_copy = jni::JNI_FALSE };
         }
         return pointer;

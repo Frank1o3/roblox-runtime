@@ -7,7 +7,6 @@
 [dependencies]
     cpal.workspace=true
     libc.workspace=true
-    roblox-logging.workspace=true
 
 [features]
     default=["pipewire", "pulseaudio"]

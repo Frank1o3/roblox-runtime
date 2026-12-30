@@ -77,8 +77,16 @@ pub fn system_root() -> Option<PathBuf> {
 
 /// Copy the Android `/system` root into a C buffer. Returns the required byte
 /// count excluding the NUL terminator, whether or not the buffer fits.
+///
+/// # Safety
+///
+/// `output` must be null or point to `capacity` writable bytes. The buffer is
+/// written only when both `output` is non-null and `capacity > 0`.
 #[unsafe(no_mangle)]
-pub extern "C" fn roblox_android_copy_system_root(output: *mut c_char, capacity: usize) -> usize {
+pub unsafe extern "C" fn roblox_android_copy_system_root(
+    output: *mut c_char,
+    capacity: usize,
+) -> usize {
     let root = PATHS
         .read()
         .unwrap_or_else(|p| p.into_inner())
@@ -86,6 +94,8 @@ pub extern "C" fn roblox_android_copy_system_root(output: *mut c_char, capacity:
         .clone();
     let Some(path) = root else {
         if !output.is_null() && capacity > 0 {
+            // SAFETY: the non-null check and capacity > 0 guarantee a writable
+            // first byte for the empty-string terminator.
             unsafe { output.write(0) };
         }
         return 0;
@@ -94,6 +104,8 @@ pub extern "C" fn roblox_android_copy_system_root(output: *mut c_char, capacity:
     let bytes = value.as_bytes();
     if !output.is_null() && capacity > 0 {
         let n = bytes.len().min(capacity - 1);
+        // SAFETY: `output` points to `capacity` writable bytes and `n + 1 <=
+        // capacity`, so the copy and terminator write remain in bounds.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast(), n);
             output.add(n).write(0);
@@ -314,11 +326,17 @@ mod path_bridge_tests {
         set_files_dir(&files);
         set_system_root(&system);
         assert_eq!(files_dir(), files);
+        // SAFETY: `roblox_android_files_dir` returns a live NUL-terminated
+        // process-global C string.
         let native_files = unsafe { CStr::from_ptr(roblox_android_files_dir()) };
         assert_eq!(native_files.to_str().unwrap(), files.to_str().unwrap());
         let mut output = [0 as c_char; 512];
-        let required = roblox_android_copy_system_root(output.as_mut_ptr(), output.len());
+        // SAFETY: `output` is a live 512-byte buffer and its length is passed
+        // as the capacity.
+        let required =
+            unsafe { roblox_android_copy_system_root(output.as_mut_ptr(), output.len()) };
         assert_eq!(required, system.to_string_lossy().len());
+        // SAFETY: the call above NUL-terminated the non-empty output buffer.
         let native_system = unsafe { CStr::from_ptr(output.as_ptr()) };
         assert_eq!(native_system.to_str().unwrap(), system.to_str().unwrap());
     }

@@ -121,7 +121,7 @@ pub fn exported_symbols(path: &Path) -> io::Result<BTreeMap<String, u64>> {
     }
     let symbols = read_at(&mut f, off, size as usize, "dynamic symbol table")?;
     let mut exports = BTreeMap::new();
-    for entry in symbols.chunks_exact(SYM_LEN) {
+    for entry in symbols.as_chunks::<SYM_LEN>().0 {
         let name_offset = u32le(entry, 0) as usize;
         let binding = entry[4] >> 4;
         let visibility = entry[5] & 0x03;
@@ -297,7 +297,7 @@ pub fn undefined_symbols(path: &Path) -> io::Result<Imports> {
     let syms = read_at(&mut f, sym_off, sym_size as usize, ".dynsym")?;
 
     let mut out = Imports::new();
-    for chunk in syms.chunks_exact(SYM_LEN) {
+    for chunk in syms.as_chunks::<SYM_LEN>().0 {
         if u16le(chunk, 0x06) != SHN_UNDEF {
             continue;
         }

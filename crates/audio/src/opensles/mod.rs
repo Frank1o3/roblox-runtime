@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::logline::{log, Priority, OPENSL_TAG};
+use crate::logline::{OPENSL_TAG, Priority, log};
 use crate::types::*;
 
 pub mod backend;
@@ -71,7 +71,9 @@ macro_rules! iid {
             node: [0; 6],
         };
         pub fn $accessor() -> SlIid {
-            SlIid { addr: &$storage as *const SLInterfaceID as usize }
+            SlIid {
+                addr: &$storage as *const SLInterfaceID as usize,
+            }
         }
     };
 }
@@ -81,7 +83,10 @@ iid!(IID_STORAGE_PLAY, play);
 iid!(IID_STORAGE_RECORD, record);
 iid!(IID_STORAGE_VOLUME, volume);
 iid!(IID_STORAGE_BUFFER_QUEUE, buffer_queue);
-iid!(IID_STORAGE_ANDROID_SIMPLE_BUFFER_QUEUE, android_simple_buffer_queue);
+iid!(
+    IID_STORAGE_ANDROID_SIMPLE_BUFFER_QUEUE,
+    android_simple_buffer_queue
+);
 iid!(IID_STORAGE_ANDROID_CONFIGURATION, android_configuration);
 // Not exported: the engine never references SL_IID_OUTPUTMIX as a linked
 // symbol (see the eight-symbol list above, which does not include it), so
@@ -105,7 +110,10 @@ pub enum SlLocator {
     /// `SLDataLocator_OutputMix`: which mix object the player sinks into.
     OutputMix { mix: Option<MixHandle> },
     /// `SLDataLocator_IODevice`: which input device a recorder reads from.
-    IoDevice { device_type: SLuint32, device_id: SLuint32 },
+    IoDevice {
+        device_type: SLuint32,
+        device_id: SLuint32,
+    },
     /// Any other locator type, by its type code.
     Other(SLuint32),
 }
@@ -159,7 +167,8 @@ pub type MixHandle = usize;
 
 static ENGINES: OnceLock<Mutex<BTreeMap<EngineHandle, Arc<EngineObject>>>> = OnceLock::new();
 static MIXES: OnceLock<Mutex<BTreeMap<MixHandle, Arc<MixObject>>>> = OnceLock::new();
-static PLAYERS: OnceLock<Mutex<BTreeMap<PlayerHandle, Arc<player::PlayerShared>>>> = OnceLock::new();
+static PLAYERS: OnceLock<Mutex<BTreeMap<PlayerHandle, Arc<player::PlayerShared>>>> =
+    OnceLock::new();
 static RECORDERS: OnceLock<Mutex<BTreeMap<RecorderHandle, Arc<recorder::RecorderShared>>>> =
     OnceLock::new();
 
@@ -229,7 +238,8 @@ impl EngineObject {
     /// `Realize` succeeds without doing anything: PipeWire reachability was
     /// already confirmed by `slCreateEngine`.
     pub fn realize(&self, _async_: SLboolean) -> SLresult {
-        self.state.store(SL_OBJECT_STATE_REALIZED, Ordering::Release);
+        self.state
+            .store(SL_OBJECT_STATE_REALIZED, Ordering::Release);
         SL_RESULT_SUCCESS
     }
 
@@ -252,7 +262,8 @@ impl EngineObject {
     }
 
     pub fn destroy(&self, handle: EngineHandle) -> SLresult {
-        self.state.store(SL_OBJECT_STATE_UNREALIZED, Ordering::Release);
+        self.state
+            .store(SL_OBJECT_STATE_UNREALIZED, Ordering::Release);
         lock(engines()).remove(&handle);
         SL_RESULT_SUCCESS
     }
@@ -380,7 +391,11 @@ impl EngineObject {
         // served from the default — the caller asked for a particular
         // microphone and getting a different one without being told is worse
         // than being refused.
-        let SlLocator::IoDevice { device_type, device_id } = source else {
+        let SlLocator::IoDevice {
+            device_type,
+            device_id,
+        } = source
+        else {
             return SL_RESULT_CONTENT_UNSUPPORTED;
         };
         if *device_type != SL_IODEVICE_AUDIOINPUT {
@@ -418,7 +433,8 @@ impl EngineObject {
         // reinterpreted bytes. Playback can afford a conversion table because
         // the host converts on the way out; capture would have to convert on
         // the way in, which is work nothing has asked for.
-        if *bits_per_sample != 16 || *container_size != 16 || *endianness == SL_BYTEORDER_BIGENDIAN {
+        if *bits_per_sample != 16 || *container_size != 16 || *endianness == SL_BYTEORDER_BIGENDIAN
+        {
             log_opensl(
                 Priority::Error,
                 &format!(
@@ -478,9 +494,12 @@ impl EngineObject {
                 return SL_RESULT_FEATURE_UNSUPPORTED;
             }
         }
-        *out = Some(insert(mixes(), Arc::new(MixObject {
-            state: AtomicU32::new(SL_OBJECT_STATE_UNREALIZED),
-        })));
+        *out = Some(insert(
+            mixes(),
+            Arc::new(MixObject {
+                state: AtomicU32::new(SL_OBJECT_STATE_UNREALIZED),
+            }),
+        ));
         SL_RESULT_SUCCESS
     }
 
@@ -570,7 +589,8 @@ impl EngineObject {
 
 impl MixObject {
     pub fn realize(&self, _async_: SLboolean) -> SLresult {
-        self.state.store(SL_OBJECT_STATE_REALIZED, Ordering::Release);
+        self.state
+            .store(SL_OBJECT_STATE_REALIZED, Ordering::Release);
         SL_RESULT_SUCCESS
     }
 
@@ -593,7 +613,8 @@ impl MixObject {
     }
 
     pub fn destroy(&self, handle: MixHandle) -> SLresult {
-        self.state.store(SL_OBJECT_STATE_UNREALIZED, Ordering::Release);
+        self.state
+            .store(SL_OBJECT_STATE_UNREALIZED, Ordering::Release);
         lock(mixes()).remove(&handle);
         SL_RESULT_SUCCESS
     }
@@ -601,10 +622,7 @@ impl MixObject {
     /// No per-device routing surface: this backend has exactly one
     /// destination (the shared host session), chosen by the host's own
     /// session manager rather than by device ID.
-    pub fn get_destination_output_device_ids(
-        &self,
-        num_devices: Option<&mut SLint32>,
-    ) -> SLresult {
+    pub fn get_destination_output_device_ids(&self, num_devices: Option<&mut SLint32>) -> SLresult {
         if let Some(out) = num_devices {
             *out = 0;
         }
@@ -676,9 +694,12 @@ pub fn sl_create_engine(
         return SL_RESULT_PARAMETER_INVALID;
     };
 
-    *out = Some(insert(engines(), Arc::new(EngineObject {
-        state: AtomicU32::new(SL_OBJECT_STATE_UNREALIZED),
-    })));
+    *out = Some(insert(
+        engines(),
+        Arc::new(EngineObject {
+            state: AtomicU32::new(SL_OBJECT_STATE_UNREALIZED),
+        }),
+    ));
     SL_RESULT_SUCCESS
 }
 
@@ -706,9 +727,12 @@ pub fn get_recorder(handle: RecorderHandle) -> Option<Arc<recorder::RecorderShar
 /// availability gate does, and its test tolerates either answer).
 #[cfg(test)]
 pub(crate) fn test_engine() -> EngineHandle {
-    insert(engines(), Arc::new(EngineObject {
-        state: AtomicU32::new(SL_OBJECT_STATE_UNREALIZED),
-    }))
+    insert(
+        engines(),
+        Arc::new(EngineObject {
+            state: AtomicU32::new(SL_OBJECT_STATE_UNREALIZED),
+        }),
+    )
 }
 
 #[cfg(test)]

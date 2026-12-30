@@ -6,7 +6,9 @@ use std::ffi::c_void;
 
 const PROTOCOL: &str = "PermissionsProtocol";
 const MICROPHONE: &str = "MICROPHONE_ACCESS";
-const SUPPORTED: [&str; 2] = [MICROPHONE, "LOCAL_NETWORK"];
+// Keep microphone input disabled until the runtime's WebRTC/AAudio capture
+// integration is ready. Other supported permissions continue to work.
+const SUPPORTED: [&str; 1] = ["LOCAL_NETWORK"];
 
 fn uses_dual_response(requested: bool, protocol: &str) -> bool {
     requested && protocol == PROTOCOL
@@ -219,62 +221,6 @@ fn async_handler_run(
     jnivm::JniValue::Void
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{PROTOCOL, deliver_response};
-
-    #[test]
-    fn dual_permission_response_publishes_before_resolving_same_body() {
-        let events = std::cell::RefCell::new(Vec::new());
-        let body = String::from("{\"status\":\"AUTHORIZED\"}");
-        let published = body.clone();
-        let resolved = body.clone();
-
-        deliver_response(
-            true,
-            PROTOCOL,
-            Some(|| events.borrow_mut().push(("publish", published))),
-            || events.borrow_mut().push(("resolve", resolved)),
-        )
-        .unwrap();
-
-        assert_eq!(
-            *events.borrow(),
-            [("publish", body.clone()), ("resolve", body)]
-        );
-    }
-
-    #[test]
-    fn disabled_dual_response_only_resolves() {
-        let events = std::cell::RefCell::new(Vec::new());
-        deliver_response(false, PROTOCOL, None::<fn()>, || {
-            events.borrow_mut().push("resolve")
-        })
-        .unwrap();
-        assert_eq!(*events.borrow(), ["resolve"]);
-    }
-
-    #[test]
-    fn other_protocol_ignores_permission_dual_response_setting() {
-        let events = std::cell::RefCell::new(Vec::new());
-        deliver_response(true, "Linking", None::<fn()>, || {
-            events.borrow_mut().push("resolve")
-        })
-        .unwrap();
-        assert_eq!(*events.borrow(), ["resolve"]);
-    }
-
-    #[test]
-    fn requested_dual_response_without_publisher_fails_before_resolution() {
-        let events = std::cell::RefCell::new(Vec::new());
-        let result = deliver_response(true, PROTOCOL, None::<fn()>, || {
-            events.borrow_mut().push("resolve")
-        });
-        assert_eq!(result, Err("protocol response native is unavailable"));
-        assert!(events.borrow().is_empty());
-    }
-}
-
 fn arm_rust(set: *mut c_void, publish: Option<*mut c_void>, respond: *mut c_void, dual: bool) {
     const ASYNC_HANDLER: &str = "com/roblox/universalapp/messagebus/RequestHandlerAsyncRaw";
     const MESSAGE_BUS: &str = "com/roblox/universalapp/messagebus/MessageBus";
@@ -389,4 +335,60 @@ pub fn arm(mut symbol: impl FnMut(&str) -> Option<*mut c_void>) {
     }
 
     arm_rust(set, publish, respond, dual);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PROTOCOL, deliver_response};
+
+    #[test]
+    fn dual_permission_response_publishes_before_resolving_same_body() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let body = String::from("{\"status\":\"AUTHORIZED\"}");
+        let published = body.clone();
+        let resolved = body.clone();
+
+        deliver_response(
+            true,
+            PROTOCOL,
+            Some(|| events.borrow_mut().push(("publish", published))),
+            || events.borrow_mut().push(("resolve", resolved)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            *events.borrow(),
+            [("publish", body.clone()), ("resolve", body)]
+        );
+    }
+
+    #[test]
+    fn disabled_dual_response_only_resolves() {
+        let events = std::cell::RefCell::new(Vec::new());
+        deliver_response(false, PROTOCOL, None::<fn()>, || {
+            events.borrow_mut().push("resolve")
+        })
+        .unwrap();
+        assert_eq!(*events.borrow(), ["resolve"]);
+    }
+
+    #[test]
+    fn other_protocol_ignores_permission_dual_response_setting() {
+        let events = std::cell::RefCell::new(Vec::new());
+        deliver_response(true, "Linking", None::<fn()>, || {
+            events.borrow_mut().push("resolve")
+        })
+        .unwrap();
+        assert_eq!(*events.borrow(), ["resolve"]);
+    }
+
+    #[test]
+    fn requested_dual_response_without_publisher_fails_before_resolution() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let result = deliver_response(true, PROTOCOL, None::<fn()>, || {
+            events.borrow_mut().push("resolve")
+        });
+        assert_eq!(result, Err("protocol response native is unavailable"));
+        assert!(events.borrow().is_empty());
+    }
 }

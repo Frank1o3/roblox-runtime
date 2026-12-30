@@ -1,11 +1,8 @@
 //! Feed the VM's invented answers into the runtime's gap inventory.
 //!
-//! The C++ path bridges libjnivm's `Constructed Unresolved symbol` log line to
-//! `roblox_unimplemented_record` through `crates/native-sys/native/jnivm_logger/log.cpp`. This
-//! module is the Rust VM's equivalent, without the message-matching fragility:
-//! the call sites record at the exact moment the VM invents a registration,
-//! with libjnivm's wording preserved so the report's rows stay comparable
-//! across backends.
+//! The call sites record at the exact moment the VM invents a registration,
+//! avoiding the message-matching fragility of parsing log output. The historical
+//! libjnivm wording is preserved so existing report rows stay comparable.
 //!
 //! `roblox_unimplemented_record` is resolved through the dynamic loader rather
 //! than an extern declaration: this crate stays linkable on its own (its tests
@@ -35,13 +32,15 @@ fn record() -> Option<&'static RecordFn> {
             if address.is_null() {
                 return None;
             }
+            // SAFETY: the non-null dlsym result is the recorder's extern "C"
+            // function with the exact signature declared by `RecordFn`.
             Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, RecordFn>(address) })
         })
         .as_ref()
 }
 
-/// libjnivm's exact marker wording, kept so a Rust-VM report reads the same
-/// as a C++-VM report side by side.
+/// Historical libjnivm marker wording, kept so existing report parsers and
+/// captured logs stay comparable.
 const MARKER: &str = "Constructed Unresolved symbol";
 
 fn record_detail(detail: String) {

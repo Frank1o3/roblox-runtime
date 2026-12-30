@@ -36,7 +36,7 @@ pub fn available_for_surface() -> bool {
         return false;
     };
     extensions.iter().any(|extension| {
-        // Vulkan guarantees this fixed-size extension name is NUL terminated.
+        // SAFETY: Vulkan guarantees this fixed-size extension name is NUL terminated.
         let name = unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) };
         name == required
     })
@@ -50,7 +50,7 @@ pub fn loader_symbol() -> Option<*mut c_void> {
 pub const LIBRARY_NAMES: [&str; 2] = ["libvulkan.so", "libvulkan.so.1"];
 
 pub(crate) fn host_proc(instance: vk::Instance, name: &CStr) -> vk::PFN_vkVoidFunction {
-    let Some(entry) = entry() else { return None };
+    let entry = entry()?;
     // SAFETY: `name` is NUL terminated; `instance` is null or a host Vulkan handle.
     unsafe { entry.get_instance_proc_addr(instance, name.as_ptr()) }
 }

@@ -41,6 +41,38 @@ struct StartupBootstrap {
 
 static STARTUP_BOOTSTRAP: OnceLock<StartupBootstrap> = OnceLock::new();
 
+fn shell_flag_keys(fast_flags: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Object(flags)) = serde_json::from_str(fast_flags) else {
+        return Vec::new();
+    };
+    let mut keys = flags
+        .keys()
+        .filter(|key| {
+            key.starts_with("FFlag") || key.starts_with("FInt") || key.starts_with("FString")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    keys
+}
+
+#[cfg(test)]
+mod startup_bootstrap_tests {
+    use super::shell_flag_keys;
+
+    #[test]
+    fn shell_flag_keys_only_exposes_supported_typed_flag_names() {
+        assert_eq!(
+            shell_flag_keys(
+                r#"{"FStringB":"x","not-a-flag":true,"FFlagA":false,"FIntC":3,"FFlagA2":true}"#
+            ),
+            ["FFlagA", "FFlagA2", "FIntC", "FStringB"]
+        );
+        assert!(shell_flag_keys("[]").is_empty());
+        assert!(shell_flag_keys("not-json").is_empty());
+    }
+}
+
 #[allow(unsafe_code)]
 extern "C" fn run_startup_bootstrap() {
     let Some(plan) = STARTUP_BOOTSTRAP.get() else {
@@ -490,6 +522,13 @@ impl LoadedEngine {
             .ok_or(JniError::MissingBootstrapNative(
                 "nativeInitializeNativeFlags",
             ))?;
+        let configured_shell_flags = shell_flag_keys(&fast_flags);
+        roblox_jni_bridge::hooks::set_shell_flag_keys(configured_shell_flags.clone())
+            .map_err(|_| JniError::BootstrapAlreadyInstalled)?;
+        eprintln!(
+            "[runtime] exposing {} configured FastFlag keys to NativeHelper",
+            configured_shell_flags.len()
+        );
         STARTUP_BOOTSTRAP
             .set(StartupBootstrap {
                 preload_native,
@@ -560,8 +599,8 @@ impl LoadedEngine {
             .symbol("Java_com_google_androidgamesdk_GameActivity_initializeNativeCode")
             .ok_or(JniError::MissingGameActivityInit)?;
         let env = jnivm::current_env().ok_or(JniError::JniNotInitialized)?;
-        let activity = roblox_jni_bridge::game_activity::shared_activity_ref()
-            .map_err(JniError::JniVm)?;
+        let activity =
+            roblox_jni_bridge::game_activity::shared_activity_ref().map_err(JniError::JniVm)?;
         let internal = jnivm::new_string_ref(internal_path).map_err(JniError::JniVm)?;
         let obb = jnivm::new_string_ref(obb_path).map_err(JniError::JniVm)?;
         let external = jnivm::new_string_ref(external_path).map_err(JniError::JniVm)?;
@@ -682,10 +721,7 @@ fn create_java_vm() -> Result<(), JniError> {
     })
     .map_err(|_| JniError::BootstrapAlreadyInstalled)?;
     jnivm::create_vm().map_err(JniError::JniVm)?;
-    roblox_jni_bridge::register_rust_hooks().map_err(JniError::JniVm)?;
-    // Temporary compatibility bridge for the Java classes that are still
-    // registered by the native framework layer; removed with those ports.
-    roblox_jni_bridge::jni::init_compat_bridge().map_err(JniError::JniVm)
+    roblox_jni_bridge::register_rust_hooks().map_err(JniError::JniVm)
 }
 
 fn current_jni_env() -> Option<*mut std::ffi::c_void> {

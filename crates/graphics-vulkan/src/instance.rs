@@ -101,7 +101,7 @@ pub(crate) extern "system" fn enumerate_instance_extension_properties(
     };
     let surface_extension = host_surface_extension();
     let has_host_surface = extensions.iter().any(|property| {
-        // Vulkan specifies a NUL-terminated name in each fixed-size field.
+        // SAFETY: Vulkan specifies a NUL-terminated name in each fixed-size field.
         (unsafe { CStr::from_ptr(property.extension_name.as_ptr()) }) == surface_extension
     });
     let has_android_surface = extensions.iter().any(|property| {
@@ -122,8 +122,8 @@ pub(crate) extern "system" fn enumerate_instance_extension_properties(
     }
 
     let total = extensions.len() as u32;
-    // SAFETY: Vulkan's two-call enumeration contract supplies a valid count pointer.
     if properties.is_null() {
+        // SAFETY: Vulkan's two-call enumeration contract supplies a valid count pointer.
         unsafe {
             *property_count = total;
         }

@@ -281,6 +281,8 @@ pub fn apply_one(
         }
         RelocKind::IRelative => {
             let resolver_addr = base.wrapping_add(rela.addend as u64);
+            // SAFETY: on x86_64 the relocated resolver slot holds the address
+            // of a zero-argument C function that returns its target address.
             let target_addr: u64 = unsafe {
                 #[cfg(target_arch = "x86_64")]
                 {

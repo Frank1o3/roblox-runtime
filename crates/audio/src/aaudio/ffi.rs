@@ -93,12 +93,12 @@ unsafe extern "C" fn builder_open_stream(
     unsafe { out.write(std::ptr::null_mut()) };
     let mut stream_handle = None;
     let result = stream::open_stream(builder, Some(&mut stream_handle));
-    if result == AAUDIO_OK {
-        if let Some(stream_handle) = stream_handle {
-            // SAFETY: same live output slot as above; the pointer is an opaque
-            // registry key and is only interpreted by this AAudio adapter.
-            unsafe { out.write(stream_handle as *mut c_void) };
-        }
+    if result == AAUDIO_OK
+        && let Some(stream_handle) = stream_handle
+    {
+        // SAFETY: same live output slot as above; the pointer is an opaque
+        // registry key and is only interpreted by this AAudio adapter.
+        unsafe { out.write(stream_handle as *mut c_void) };
     }
     result
 }
@@ -206,32 +206,107 @@ unsafe extern "C" fn stream_read(
 /// The guest's virtual `libaaudio.so` symbol table.
 pub fn symbols() -> Vec<(&'static str, *mut c_void)> {
     [
-        ("AAudio_createStreamBuilder", create_stream_builder as *const () as *mut c_void),
-        ("AAudioStreamBuilder_delete", delete_stream_builder as *const () as *mut c_void),
-        ("AAudioStreamBuilder_openStream", builder_open_stream as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setBufferCapacityInFrames", builder_set_buffer_capacity as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setDataCallback", builder_set_data_callback as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setDirection", builder_set_direction as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setErrorCallback", builder_set_error_callback as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setFormat", builder_set_format as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setInputPreset", builder_set_input_preset as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setPerformanceMode", builder_set_performance_mode as *const () as *mut c_void),
-        ("AAudioStreamBuilder_setUsage", builder_set_usage as *const () as *mut c_void),
-        ("AAudioStream_close", stream_close as *const () as *mut c_void),
-        ("AAudioStream_getBufferCapacityInFrames", stream_get_buffer_capacity as *const () as *mut c_void),
-        ("AAudioStream_getBufferSizeInFrames", stream_get_buffer_size as *const () as *mut c_void),
-        ("AAudioStream_getChannelCount", stream_get_channel_count as *const () as *mut c_void),
-        ("AAudioStream_getFormat", stream_get_format as *const () as *mut c_void),
-        ("AAudioStream_getFramesPerBurst", stream_get_frames_per_burst as *const () as *mut c_void),
-        ("AAudioStream_getSampleRate", stream_get_sample_rate as *const () as *mut c_void),
-        ("AAudioStream_getState", stream_get_state as *const () as *mut c_void),
-        ("AAudioStream_waitForStateChange", stream_wait_for_state_change as *const () as *mut c_void),
-        ("AAudioStream_getXRunCount", stream_get_xrun_count as *const () as *mut c_void),
+        (
+            "AAudio_createStreamBuilder",
+            create_stream_builder as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_delete",
+            delete_stream_builder as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_openStream",
+            builder_open_stream as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setBufferCapacityInFrames",
+            builder_set_buffer_capacity as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setDataCallback",
+            builder_set_data_callback as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setDirection",
+            builder_set_direction as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setErrorCallback",
+            builder_set_error_callback as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setFormat",
+            builder_set_format as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setInputPreset",
+            builder_set_input_preset as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setPerformanceMode",
+            builder_set_performance_mode as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStreamBuilder_setUsage",
+            builder_set_usage as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_close",
+            stream_close as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getBufferCapacityInFrames",
+            stream_get_buffer_capacity as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getBufferSizeInFrames",
+            stream_get_buffer_size as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getChannelCount",
+            stream_get_channel_count as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getFormat",
+            stream_get_format as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getFramesPerBurst",
+            stream_get_frames_per_burst as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getSampleRate",
+            stream_get_sample_rate as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getState",
+            stream_get_state as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_waitForStateChange",
+            stream_wait_for_state_change as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_getXRunCount",
+            stream_get_xrun_count as *const () as *mut c_void,
+        ),
         ("AAudioStream_read", stream_read as *const () as *mut c_void),
-        ("AAudioStream_requestPause", stream_request_pause as *const () as *mut c_void),
-        ("AAudioStream_requestStart", stream_request_start as *const () as *mut c_void),
-        ("AAudioStream_requestStop", stream_request_stop as *const () as *mut c_void),
-        ("AAudioStream_setBufferSizeInFrames", stream_set_buffer_size as *const () as *mut c_void),
+        (
+            "AAudioStream_requestPause",
+            stream_request_pause as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_requestStart",
+            stream_request_start as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_requestStop",
+            stream_request_stop as *const () as *mut c_void,
+        ),
+        (
+            "AAudioStream_setBufferSizeInFrames",
+            stream_set_buffer_size as *const () as *mut c_void,
+        ),
     ]
     .into_iter()
     .collect()

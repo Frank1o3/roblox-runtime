@@ -1,3 +1,0 @@
-[submodule "third_party/libjnivm"]
-	path = third_party/libjnivm
-	url = https://github.com/ChristopherHX/libjnivm

@@ -99,9 +99,6 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
     // OpenSL ES. Data symbols, so a missing one fails the DT_NEEDED walk rather
     // than the first audio call — see `opensles_overrides`.
     v.extend(opensles_overrides());
-    // `pthread_create`, forwarded untouched unless `RBX_RUNTIME_TRACE_THREADS=1` —
-    // see `thread_overrides` and `crates/native-sys/native/thread_trace.cpp`.
-    v.extend(thread_overrides());
     if std::env::var_os("RBX_RUNTIME_TRACE_PATHS").is_some() {
         system_paths::set_trace(true);
         unsafe extern "C" {
@@ -111,11 +108,7 @@ pub fn function_overrides() -> Vec<(&'static str, *mut c_void)> {
         unsafe { roblox_set_path_trace(1) };
     }
     if std::env::var_os("RBX_RUNTIME_TRACE_THREADS").is_some() {
-        unsafe extern "C" {
-            fn roblox_set_thread_trace(on: c_int);
-        }
-        // SAFETY: sets one bool in thread_trace.cpp.
-        unsafe { roblox_set_thread_trace(1) };
+        pthread::set_thread_trace(true);
     }
     // A silent abort costs more debugging time than these wrappers cost anything.
     v.extend(trace::always_on());
@@ -404,10 +397,12 @@ extern "C" fn gnu_strerror_r(errnum: c_int, buf: *mut c_char, buflen: usize) -> 
 }
 
 extern "C" fn strlen_chk(s: *const c_char, _bound: usize) -> usize {
+    // SAFETY: caller guarantees a valid NUL-terminated string.
     unsafe { strlen(s) }
 }
 
 extern "C" fn strchr_chk(s: *const c_char, c: c_int, _bound: usize) -> *mut c_char {
+    // SAFETY: caller guarantees a valid NUL-terminated string.
     unsafe { strchr(s, c) }
 }
 
@@ -418,18 +413,22 @@ extern "C" fn strncpy_chk2(
     _dst_len: usize,
     _src_len: usize,
 ) -> *mut c_char {
+    // SAFETY: caller guarantees `dst` and `src` are valid for `n` bytes.
     unsafe { strncpy(dst, src, n) }
 }
 
 extern "C" fn write_chk(fd: c_int, buf: *const c_void, count: usize, _bound: usize) -> isize {
+    // SAFETY: caller guarantees `buf` is readable for `count` bytes.
     unsafe { write(fd, buf, count) }
 }
 
 extern "C" fn umask_chk(mode: u32) -> u32 {
+    // SAFETY: `umask` has no pointer preconditions.
     unsafe { umask(mode) }
 }
 
 extern "C" fn poll_chk(fds: *mut c_void, nfds: u64, timeout: c_int, _bound: usize) -> c_int {
+    // SAFETY: caller guarantees `fds` is valid for `nfds` poll descriptors.
     unsafe { poll(fds, nfds, timeout) }
 }
 
@@ -439,6 +438,8 @@ extern "C" fn readlink_chk(
     size: usize,
     _bound: usize,
 ) -> isize {
+    // SAFETY: caller guarantees `path` is a valid C string and `buf` is
+    // writable for `size` bytes.
     unsafe { readlink(path, buf, size) }
 }
 
@@ -457,6 +458,8 @@ extern "C" fn fread_chk(
         set_errno(75);
         return 0;
     }
+    // SAFETY: caller guarantees `ptr` is writable for `bytes` and `stream` is
+    // a valid FILE pointer.
     unsafe { fread(ptr, size, n, stream) }
 }
 
@@ -775,10 +778,9 @@ pub fn opensles_overrides() -> Vec<(&'static str, *mut c_void)> {
 /// stream creation. This keeps virtual-library registration and
 /// `supportsAAudio()` in agreement. The failure this forecloses is specific:
 /// `symtab` deciding to register
-/// `libaaudio.so` while `org.fmod.FMOD.supportsAAudio()` in
-/// `crates/native-sys/native/audio_classes.cpp` says false, which would leave FMOD on the Java
-/// path with a virtual library nobody opens — an experiment that looks like
-/// it ran and did not.
+/// `libaaudio.so` while `org.fmod.FMOD.supportsAAudio()` in the Rust audio
+/// hooks says false, which would leave FMOD on the Java path with a virtual
+/// library nobody opens — an experiment that looks like it ran and did not.
 pub fn aaudio_selected() -> bool {
     roblox_audio::aaudio::ffi::roblox_audio_backend_is_aaudio() != 0
 }
@@ -991,40 +993,4 @@ pub fn system_path_overrides() -> Vec<(&'static str, *mut c_void)> {
     // functions remain in native-sys.
     overrides.extend(system_paths::overrides());
     overrides
-}
-
-/// `pthread_create` — `crates/native-sys/native/thread_trace.cpp`.
-///
-/// Off by default and behaviourally identical to the unwrapped host function
-/// either way; the flag only decides whether the new thread announces its
-/// creator, its start routine and its own tid before running anything else.
-/// See `docs/analysis/flag-init.md` §29 for why this exists: the thread that
-/// runs `RbxStorage::init`'s failing `stat("")` calls was never traced back to
-/// whoever spawned it.
-pub fn thread_overrides() -> Vec<(&'static str, *mut c_void)> {
-    #[repr(C)]
-    struct Symbol {
-        name: *const c_char,
-        addr: *mut c_void,
-    }
-    unsafe extern "C" {
-        fn roblox_thread_symbols(count: *mut usize) -> *const Symbol;
-    }
-
-    let mut count = 0usize;
-    // SAFETY: the table is a static in thread_trace.cpp and outlives the process.
-    let table = unsafe { roblox_thread_symbols(&mut count) };
-    if table.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: `table` points at `count` initialised entries with static names.
-    let entries = unsafe { std::slice::from_raw_parts(table, count) };
-    entries
-        .iter()
-        .map(|e| {
-            // SAFETY: each `name` is a string literal in thread_trace.cpp.
-            let name = unsafe { CStr::from_ptr(e.name) }.to_str().unwrap_or("");
-            (name, e.addr)
-        })
-        .collect()
 }

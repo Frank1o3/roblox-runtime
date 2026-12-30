@@ -490,8 +490,8 @@ impl Vm {
         }
         // `java/lang/String` is the only `CharSequence` implementation this VM
         // hands out, so a hook registered under one descriptor and a call
-        // compiled against the other describe the same method. The C++ path
-        // worked around this by registering both descriptors (the original
+        // compiled against the other describe the same method. The former C++
+        // implementation worked around this by registering both descriptors (the original
         // failure was silent: `getProductName` returning String never matched
         // the `CharSequence` call the dex compiled, so every device name was
         // null); matching at lookup time removes the duplicate registration.
@@ -551,7 +551,7 @@ impl Vm {
             Ok(id) => Ok(id),
             Err(JniError::UnknownMethod(_)) => {
                 // The VM is inventing a registration the engine will call
-                // through; that is exactly the moment the C++ path logged
+                // through; that is exactly the moment the former C++ path logged
                 // `Constructed Unresolved symbol` and this report should name.
                 let class_name = self
                     .class_name(class)
@@ -951,13 +951,15 @@ impl Vm {
                 value,
                 identity: id.raw(),
                 global: false,
+                weak: false,
+                cleared: false,
             },
         );
         state.locals.entry(env.owner).or_default().insert(id);
-        if let Some(frames) = state.local_frames.get_mut(&env.owner) {
-            if let Some(top) = frames.last_mut() {
-                top.insert(id);
-            }
+        if let Some(frames) = state.local_frames.get_mut(&env.owner)
+            && let Some(top) = frames.last_mut()
+        {
+            top.insert(id);
         }
         Ok(id)
     }
@@ -1045,6 +1047,9 @@ impl Vm {
             .objects
             .get(&object)
             .ok_or(JniError::UnknownReference)?;
+        if record.cleared {
+            return Err(JniError::ClearedWeakReference);
+        }
         if !record.global
             && !state
                 .locals
@@ -1062,9 +1067,110 @@ impl Vm {
                 value,
                 identity,
                 global: true,
+                weak: false,
+                cleared: false,
             },
         );
         Ok(global)
+    }
+
+    /// Create a JNI weak global reference. The handle remains valid until
+    /// `delete_weak_global_ref`, but it does not keep its Java object alive.
+    /// A collection cycle clears the handle when no strong reference to the
+    /// same Java identity remains.
+    pub fn new_weak_global_ref(
+        &self,
+        env: &ThreadEnv,
+        object: ObjectId,
+    ) -> Result<ObjectId, JniError> {
+        self.check_env(env)?;
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let record = state
+            .objects
+            .get(&object)
+            .ok_or(JniError::UnknownReference)?;
+        if record.cleared {
+            return Err(JniError::ClearedWeakReference);
+        }
+        if !record.global
+            && !state
+                .locals
+                .get(&env.owner)
+                .is_some_and(|locals| locals.contains(&object))
+        {
+            return Err(JniError::ReferenceNotLocal);
+        }
+        let (class, value, identity) = (record.class, record.value.clone(), record.identity);
+        let weak = ObjectId(state.id());
+        state.objects.insert(
+            weak,
+            ObjectRecord {
+                class,
+                value,
+                identity,
+                global: true,
+                weak: true,
+                cleared: false,
+            },
+        );
+        Ok(weak)
+    }
+
+    /// Delete a weak global handle. A cleared handle remains valid until this
+    /// call, as required by JNI's weak-global lifetime rules.
+    pub fn delete_weak_global_ref(&self, object: ObjectId) -> Result<(), JniError> {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        match state.objects.get(&object) {
+            Some(record) if record.weak => {
+                state.objects.remove(&object);
+                Ok(())
+            }
+            Some(_) => Err(JniError::ReferenceNotLocal),
+            None => Err(JniError::UnknownReference),
+        }
+    }
+
+    /// Whether `object` is a weak global handle, including a cleared handle
+    /// that has not yet been deleted by its owner.
+    pub fn is_weak_global_ref(&self, object: ObjectId) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .objects
+            .get(&object)
+            .is_some_and(|record| record.weak)
+    }
+
+    /// Whether a weak global handle has been cleared by garbage collection.
+    pub fn is_cleared_weak_ref(&self, object: ObjectId) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .objects
+            .get(&object)
+            .is_some_and(|record| record.weak && record.cleared)
+    }
+
+    /// Whether `object` is a live strong global reference.
+    pub fn is_global_ref(&self, object: ObjectId) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .objects
+            .get(&object)
+            .is_some_and(|record| record.global && !record.weak && !record.cleared)
+    }
+
+    /// Whether `object` is a local reference owned by `env`'s thread.
+    pub fn is_local_ref(&self, env: &ThreadEnv, object: ObjectId) -> bool {
+        self.check_env(env).is_ok()
+            && self
+                .state
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .locals
+                .get(&env.owner)
+                .is_some_and(|locals| locals.contains(&object))
     }
 
     /// Compare JNI references by the Java object they name. Local and global
@@ -1075,6 +1181,8 @@ impl Vm {
         }
         let state = self.state.read().unwrap_or_else(|p| p.into_inner());
         match (state.objects.get(&left), state.objects.get(&right)) {
+            (Some(left), _) if left.weak && left.cleared => right.0 == 0,
+            (_, Some(right)) if right.weak && right.cleared => left.0 == 0,
             (Some(left), Some(right)) => left.identity == right.identity,
             _ => false,
         }
@@ -1090,7 +1198,7 @@ impl Vm {
             .unwrap_or_else(|p| p.into_inner())
             .objects
             .get(&object)
-            .map(|record| record.identity)
+            .and_then(|record| (!record.cleared).then_some(record.identity))
     }
 
     pub fn delete_local_ref(&self, env: &ThreadEnv, object: ObjectId) -> Result<(), JniError> {
@@ -1110,7 +1218,7 @@ impl Vm {
     pub fn delete_global_ref(&self, object: ObjectId) -> Result<(), JniError> {
         let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
         match state.objects.get(&object) {
-            Some(record) if record.global => {
+            Some(record) if record.global && !record.weak => {
                 state.objects.remove(&object);
                 Ok(())
             }
@@ -1126,6 +1234,9 @@ impl Vm {
             .objects
             .get(&object)
             .ok_or(JniError::UnknownReference)?;
+        if record.cleared {
+            return Err(JniError::ClearedWeakReference);
+        }
         if !record.global
             && !state
                 .locals
@@ -1330,6 +1441,9 @@ impl Vm {
     pub fn object_class_name(&self, object: u64) -> Option<String> {
         let state = self.state.read().unwrap_or_else(|p| p.into_inner());
         let record = state.objects.get(&ObjectId(object))?;
+        if record.cleared {
+            return None;
+        }
         state
             .class_records
             .get(&record.class)
@@ -1343,6 +1457,9 @@ impl Vm {
             .objects
             .get(&ObjectId(object))
             .ok_or(JniError::UnknownReference)?;
+        if source.cleared {
+            return Err(JniError::ClearedWeakReference);
+        }
         if !source.global
             && !state
                 .locals
@@ -1360,13 +1477,15 @@ impl Vm {
                 value,
                 identity,
                 global: false,
+                weak: false,
+                cleared: false,
             },
         );
         state.locals.entry(env.owner).or_default().insert(local);
-        if let Some(frames) = state.local_frames.get_mut(&env.owner) {
-            if let Some(top) = frames.last_mut() {
-                top.insert(local);
-            }
+        if let Some(frames) = state.local_frames.get_mut(&env.owner)
+            && let Some(top) = frames.last_mut()
+        {
+            top.insert(local);
         }
         Ok(local)
     }
@@ -1450,9 +1569,10 @@ impl Vm {
         let mut reachable = HashSet::new();
         let mut worklist = Vec::new();
 
-        // Roots: all globals
+        // Roots: strong globals only. Weak globals stay as handles, but their
+        // referents must not make otherwise unreachable objects live.
         for (&id, record) in &state.objects {
-            if record.global && reachable.insert(id) {
+            if record.global && !record.weak && reachable.insert(id) {
                 worklist.push(id);
             }
         }
@@ -1470,43 +1590,61 @@ impl Vm {
 
         // Roots: static field values
         for ((_field_id, receiver), val) in &state.field_values {
-            if receiver.is_none() {
-                if let JniValue::Object(Some(id)) = val {
-                    if reachable.insert(*id) {
-                        worklist.push(*id);
-                    }
-                }
+            if receiver.is_none()
+                && let JniValue::Object(Some(id)) = val
+                && reachable.insert(*id)
+            {
+                worklist.push(*id);
             }
         }
 
         // Traverse object graph
         while let Some(current_id) = worklist.pop() {
-            if let Some(record) = state.objects.get(&current_id) {
-                if let ObjectValue::ObjectArray(ref elements) = record.value {
-                    for elem in elements.iter().flatten() {
-                        if reachable.insert(*elem) {
-                            worklist.push(*elem);
-                        }
+            if let Some(record) = state.objects.get(&current_id)
+                && let ObjectValue::ObjectArray(ref elements) = record.value
+            {
+                for elem in elements.iter().flatten() {
+                    if reachable.insert(*elem) {
+                        worklist.push(*elem);
                     }
                 }
             }
 
             for ((_field_id, receiver), val) in &state.field_values {
-                if *receiver == Some(current_id) {
-                    if let JniValue::Object(Some(target_id)) = val {
-                        if reachable.insert(*target_id) {
-                            worklist.push(*target_id);
-                        }
-                    }
+                if *receiver == Some(current_id)
+                    && let JniValue::Object(Some(target_id)) = val
+                    && reachable.insert(*target_id)
+                {
+                    worklist.push(*target_id);
                 }
             }
         }
 
-        // 3. Sweep dead objects
+        // Weak references are cleared after tracing strong roots and before
+        // sweeping. A weak handle itself remains valid until its owner calls
+        // DeleteWeakGlobalRef.
+        let reachable_identities: HashSet<u64> = reachable
+            .iter()
+            .filter_map(|id| {
+                state
+                    .objects
+                    .get(id)
+                    .filter(|record| !record.weak)
+                    .map(|record| record.identity)
+            })
+            .collect();
+        for record in state.objects.values_mut().filter(|record| record.weak) {
+            if !record.cleared && !reachable_identities.contains(&record.identity) {
+                record.cleared = true;
+                record.value = ObjectValue::Opaque;
+            }
+        }
+
+        // 3. Sweep dead strong objects while retaining weak-reference handles.
         let mut collected_ids = Vec::new();
         let total_before = state.objects.len();
-        state.objects.retain(|&id, _| {
-            let keep = reachable.contains(&id);
+        state.objects.retain(|&id, record| {
+            let keep = record.weak || reachable.contains(&id);
             if !keep {
                 collected_ids.push(id);
             }
@@ -1532,7 +1670,7 @@ impl Vm {
         let stats = crate::GcStats {
             collected_objects: collected_ids.len(),
             collected_fields,
-            live_objects: state.objects.len(),
+            live_objects: state.objects.values().filter(|record| !record.weak).count(),
         };
 
         (stats, collected_ids)
@@ -1555,17 +1693,33 @@ impl Vm {
 }
 
 fn validate_class_name(name: &str) -> Result<(), JniError> {
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.ends_with('/')
-        || name.contains('.')
-        || name
-            .split('/')
-            .any(|part| part.is_empty() || part.contains(';') || part.contains('['))
-    {
-        return Err(JniError::InvalidClassName);
+    fn valid_internal_name(name: &str) -> bool {
+        !name.is_empty()
+            && !name.starts_with('/')
+            && !name.ends_with('/')
+            && !name.contains('.')
+            && name
+                .split('/')
+                .all(|part| !part.is_empty() && !part.contains(';') && !part.contains('['))
     }
-    Ok(())
+
+    let valid = if name.starts_with('[') {
+        let dimensions = name.bytes().take_while(|byte| *byte == b'[').count();
+        let component = &name[dimensions..];
+        (1..=255).contains(&dimensions)
+            && (matches!(component, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D")
+                || (component.starts_with('L')
+                    && component.ends_with(';')
+                    && valid_internal_name(&component[1..component.len() - 1])))
+    } else {
+        valid_internal_name(name)
+    };
+
+    if valid {
+        Ok(())
+    } else {
+        Err(JniError::InvalidClassName)
+    }
 }
 
 /// Whether a JNI class name names a `java/lang/Throwable` descendant. JNI
@@ -1646,6 +1800,8 @@ mod tests {
 
         // Direct element access sees the same storage and can mutate it.
         let elements = vm.primitive_array_elements::<i32>(&env, ints).unwrap();
+        // SAFETY: `elements` points into the live primitive array owned by the
+        // VM for this test scope, and indices 1 and 3 are within its length 4.
         unsafe {
             assert_eq!(*elements.add(1), 7);
             *elements.add(3) = 42;
@@ -1654,6 +1810,33 @@ mod tests {
             vm.primitive_array_region::<i32>(&env, ints, 3, 1).unwrap(),
             [42]
         );
+    }
+
+    #[test]
+    fn find_class_accepts_valid_jni_array_descriptors() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+
+        let strings = vm.find_or_define_class("[Ljava/lang/String;").unwrap();
+        let string_array = vm
+            .new_local_object(&env, strings, ObjectValue::ObjectArray(vec![None; 2]))
+            .unwrap();
+        assert_eq!(
+            vm.object_class_name(string_array.0),
+            Some("[Ljava/lang/String;".to_owned())
+        );
+        assert_eq!(vm.object_array_length(&env, string_array).unwrap(), 2);
+
+        for valid in ["[I", "[[I", "[[Ljava/lang/String;"] {
+            assert!(vm.find_or_define_class(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["[V", "[Ljava/lang/String", "[L;", "[]Ljava/lang/String;"] {
+            assert_eq!(
+                vm.find_or_define_class(invalid),
+                Err(JniError::InvalidClassName),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1867,7 +2050,7 @@ mod tests {
     #[test]
     fn test_char_sequence_descriptor_compatibility() {
         let vm = Vm::new();
-        let env = vm.attach_current_thread();
+        let _env = vm.attach_current_thread();
         let class = vm
             .find_or_define_class("android/media/AudioDeviceInfo")
             .unwrap();
@@ -2127,5 +2310,68 @@ mod tests {
         vm.delete_local_ref(&env, local).unwrap();
         assert_eq!(vm.object_identity(local), None);
         assert_eq!(vm.object_identity(global), Some(identity));
+    }
+
+    #[test]
+    fn test_weak_global_ref_clears_after_its_referent_becomes_unreachable() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+        let class = vm.find_or_define_class("com/test/WeakTarget").unwrap();
+        let local = vm
+            .new_local_object(&env, class, ObjectValue::Opaque)
+            .unwrap();
+        let identity = vm.object_identity(local).unwrap();
+        let weak = vm.new_weak_global_ref(&env, local).unwrap();
+
+        assert!(vm.is_weak_global_ref(weak));
+        assert_eq!(vm.object_identity(weak), Some(identity));
+        assert!(vm.same_object(local, weak));
+
+        // The weak handle does not clear while a local strong reference roots
+        // the same Java identity.
+        vm.gc();
+        assert!(!vm.is_cleared_weak_ref(weak));
+
+        vm.delete_local_ref(&env, local).unwrap();
+        let (stats, collected) = vm.gc();
+        assert_eq!(stats.live_objects, 0);
+        assert!(collected.is_empty());
+        assert!(vm.is_weak_global_ref(weak));
+        assert!(vm.is_cleared_weak_ref(weak));
+        assert_eq!(vm.object_identity(weak), None);
+        assert!(vm.same_object(weak, ObjectId(0)));
+        assert_eq!(
+            vm.object_value(&env, weak),
+            Err(JniError::ClearedWeakReference)
+        );
+        assert_eq!(
+            vm.clone_local_ref(&env, weak.raw()),
+            Err(JniError::ClearedWeakReference)
+        );
+
+        vm.delete_weak_global_ref(weak).unwrap();
+        assert!(!vm.is_weak_global_ref(weak));
+    }
+
+    #[test]
+    fn test_weak_global_ref_stays_live_while_a_strong_global_exists() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+        let class = vm.find_or_define_class("com/test/WeakTarget").unwrap();
+        let local = vm
+            .new_local_object(&env, class, ObjectValue::Opaque)
+            .unwrap();
+        let strong = vm.new_global_ref(&env, local).unwrap();
+        let weak = vm.new_weak_global_ref(&env, local).unwrap();
+        vm.delete_local_ref(&env, local).unwrap();
+
+        vm.gc();
+        assert!(!vm.is_cleared_weak_ref(weak));
+        assert!(vm.same_object(strong, weak));
+
+        vm.delete_global_ref(strong).unwrap();
+        vm.gc();
+        assert!(vm.is_cleared_weak_ref(weak));
+        vm.delete_weak_global_ref(weak).unwrap();
     }
 }

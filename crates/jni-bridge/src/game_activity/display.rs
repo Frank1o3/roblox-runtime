@@ -177,7 +177,9 @@ pub unsafe fn appbridge_init(
 /// equivalent) against a `libroblox.so` roblox-runtime has `dlopen`'d and never
 /// `dlclose`s. The Rust VM supplies the `JNIEnv` and class reference.
 pub unsafe fn appbridge_call_bare(native: *mut c_void) -> Result<(), String> {
-    call_bare_on(native, "com/roblox/engine/jni/NativeGLInterface")
+    // SAFETY: The caller must provide a native pointer satisfying
+    // the safety requirements of call_bare_on.
+    unsafe { call_bare_on(native, "com/roblox/engine/jni/NativeGLInterface") }
 }
 
 /// `nativeAppBridgeV2UpdateSurfaceApp/GameWithPlatformParams`.
@@ -378,6 +380,7 @@ pub unsafe fn initialize(
 /// `native` must be the mapped `initializeNativeCode` export, and each handle
 /// must be a live reference belonging to `env`'s JavaVM for the duration of
 /// this call.
+#[allow(clippy::too_many_arguments)] // Mirrors initializeNativeCode's JNI parameter list.
 pub unsafe fn initialize_with_vm_refs(
     native: *mut c_void,
     env: *mut c_void,

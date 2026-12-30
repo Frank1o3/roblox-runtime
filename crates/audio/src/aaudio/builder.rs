@@ -7,11 +7,12 @@
 //! path, never asked. Defaults mirror what a fresh builder holds before any
 //! setter runs.
 
-use std::ffi::c_void;
 use crate::types::*;
+use std::ffi::c_void;
 
-pub type AAudioStreamDataCallback =
-    Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> AAudioDataCallbackResult>;
+pub type AAudioStreamDataCallback = Option<
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> AAudioDataCallbackResult,
+>;
 pub type AAudioStreamErrorCallback =
     Option<unsafe extern "C" fn(*mut c_void, *mut c_void, AAudioResult)>;
 

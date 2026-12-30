@@ -137,8 +137,10 @@ impl SampleRing {
             // Odd means the slot is being written; the following even value
             // identifies the complete sample at this absolute index.
             slot.sequence.store(writing, Ordering::Release);
-            slot.value_bits.store(sample(i).to_bits(), Ordering::Release);
-            slot.sequence.store(writing.wrapping_add(1), Ordering::Release);
+            slot.value_bits
+                .store(sample(i).to_bits(), Ordering::Release);
+            slot.sequence
+                .store(writing.wrapping_add(1), Ordering::Release);
         }
 
         // Publish only after every retained slot contains its complete sample.
@@ -151,9 +153,7 @@ impl SampleRing {
         let written = self.written.load(Ordering::Acquire);
         let oldest_available = written.saturating_sub(self.capacity as u64);
         let mut next_read = self.read.load(Ordering::Relaxed).max(oldest_available);
-        let available = written
-            .saturating_sub(next_read)
-            .min(dst.len() as u64) as usize;
+        let available = written.saturating_sub(next_read).min(dst.len() as u64) as usize;
         let mut copied = 0;
 
         while copied < available {

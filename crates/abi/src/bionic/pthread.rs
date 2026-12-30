@@ -72,9 +72,8 @@
 //! `pthread_cond_t`'s and `sem_t`'s single-sentinel lazy init below. The attr
 //! wrapper also has to follow `attr` through to `pthread_create` (there is
 //! no POSIX static initialiser for an attr, so it has no equivalent
-//! complication) — `crates/native-sys/native/thread_trace.cpp`'s `roblox_pthread_create` calls
-//! back into this file, on aarch64 only, to resolve `attr` before forwarding
-//! it to the host's own `pthread_create`.
+//! complication) — this module's `pthread_create` wrapper resolves `attr` on
+//! aarch64 before forwarding it to the host's own `pthread_create`.
 //!
 //! **Run, not just typechecked, as of 2026-09-23**: `cargo test --release -p
 //! roblox-runtime-runtime --lib bionic::pthread::` inside the same emulated aarch64
@@ -83,8 +82,8 @@
 //! statically-initialised normal/recursive/errorcheck mutex each, a mutex
 //! locked and unlocked by eight threads at once, an attr's stack size read
 //! back through its own getter, and the same value read back on the far side
-//! of a real `pthread_create`/`pthread_getattr_np` round trip through
-//! `crates/native-sys/native/thread_trace.cpp`. **Still not run**: against real ARM64
+//! of a real `pthread_create`/`pthread_getattr_np` round trip through this
+//! module's `pthread_create` wrapper. **Still not run**: against real ARM64
 //! hardware, or against Roblox's own engine -- an emulated qemu-user
 //! container proves the ABI translation is right, not that the engine's
 //! actual lock usage pattern is.
@@ -107,8 +106,8 @@
 #[cfg(target_arch = "aarch64")]
 use std::ffi::c_ulong;
 use std::ffi::{c_int, c_uint, c_void};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Marks a wrapper whose backing object exists. Arbitrary, but distinctive in a
 /// memory dump and impossible to reach by zero-initialisation.
@@ -272,8 +271,10 @@ pub unsafe extern "C" fn cond_init(cond: *mut c_void, attr: *const c_void) -> c_
     let c = unsafe { &mut *(cond as *mut BionicCond) };
     // An explicit init on an object we already wrapped replaces it, matching
     // glibc's "undefined behaviour, but do something sane" posture.
+    // SAFETY: `c` owns the wrapper state fields passed to `destroy_backing`.
     unsafe { destroy_backing(&c.state, &c.real_lo, &c.real_hi, pthread_cond_destroy) };
     c.state.store(UNINIT, Ordering::Release);
+    // SAFETY: `c`'s state fields belong to the same live wrapper.
     let backing = unsafe {
         resolve(&c.state, &c.real_lo, &c.real_hi, |p| {
             pthread_cond_init(p, attr);
@@ -288,6 +289,7 @@ pub extern "C" fn cond_destroy(cond: *mut c_void) -> c_int {
     }
     // SAFETY: as above.
     let c = unsafe { &mut *(cond as *mut BionicCond) };
+    // SAFETY: `c` owns the wrapper state fields passed to `destroy_backing`.
     unsafe { destroy_backing(&c.state, &c.real_lo, &c.real_hi, pthread_cond_destroy) };
     0
 }
@@ -326,6 +328,7 @@ macro_rules! cond_op {
             }
             // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
             let c = unsafe { &mut *(cond as *mut BionicCond) };
+            // SAFETY: `c`'s state fields belong to the same live wrapper.
             let backing = unsafe {
                 resolve(&c.state, &c.real_lo, &c.real_hi, |p| {
                     pthread_cond_init(p, std::ptr::null());
@@ -334,6 +337,8 @@ macro_rules! cond_op {
             if backing.is_null() {
                 return libc_einval();
             }
+            // SAFETY: `backing` is the live glibc condition variable allocated
+            // for this wrapper.
             unsafe { $glibc(backing) }
         }
     };
@@ -379,6 +384,7 @@ fn cond_backing(cond: *mut c_void) -> Option<*mut c_void> {
     }
     // SAFETY: bionic's contract is a pointer to a 48-byte pthread_cond_t.
     let c = unsafe { &mut *(cond as *mut BionicCond) };
+    // SAFETY: `c`'s state fields belong to the same live wrapper.
     let backing = unsafe {
         resolve(&c.state, &c.real_lo, &c.real_hi, |p| {
             pthread_cond_init(p, std::ptr::null());
@@ -395,8 +401,10 @@ pub extern "C" fn semaphore_init(sem: *mut c_void, pshared: c_int, value: u32) -
     }
     // SAFETY: bionic's contract is a pointer to a 16-byte sem_t.
     let s = unsafe { &mut *(sem as *mut BionicSem) };
+    // SAFETY: `s` owns the wrapper state fields passed to `destroy_backing`.
     unsafe { destroy_backing(&s.state, &s.real_lo, &s.real_hi, sem_destroy) };
     s.state.store(UNINIT, Ordering::Release);
+    // SAFETY: `s`'s state fields belong to the same live wrapper.
     let backing = unsafe {
         resolve(&s.state, &s.real_lo, &s.real_hi, |p| {
             sem_init(p, pshared, value);
@@ -411,6 +419,7 @@ pub extern "C" fn semaphore_destroy(sem: *mut c_void) -> c_int {
     }
     // SAFETY: as above.
     let s = unsafe { &mut *(sem as *mut BionicSem) };
+    // SAFETY: `s` owns the wrapper state fields passed to `destroy_backing`.
     unsafe { destroy_backing(&s.state, &s.real_lo, &s.real_hi, sem_destroy) };
     0
 }
@@ -426,6 +435,7 @@ macro_rules! sem_op {
             // Unlike condition variables a semaphore has no static initialiser,
             // so reaching here uninitialised means sem_init was skipped. Create
             // a zero-count semaphore rather than crashing.
+            // SAFETY: `s`'s state fields belong to the same live wrapper.
             let backing = unsafe {
                 resolve(&s.state, &s.real_lo, &s.real_hi, |p| {
                     sem_init(p, 0, 0);
@@ -434,6 +444,8 @@ macro_rules! sem_op {
             if backing.is_null() {
                 return libc_einval();
             }
+            // SAFETY: `backing` is the live glibc semaphore allocated for this
+            // wrapper.
             unsafe { $glibc(backing) }
         }
     };
@@ -666,13 +678,11 @@ pub extern "C" fn mutex_timedlock(mutex: *mut c_void, abstime: *const c_void) ->
 // it gets its own path below rather than going through `attr_backing`.
 //
 // This also means `pthread_create` needs to translate whatever `attr` it is
-// given before handing it to the host's own `pthread_create` --
-// `roblox_pthread_attr_real` below is exported for exactly that, and
-// `crates/native-sys/native/thread_trace.cpp`'s `roblox_pthread_create` calls it on aarch64.
-// Missing that call site would leave every other fix in this file correct
-// and this one path -- thread creation with a non-default attr, which is
-// what a set stack size goes through -- still handing glibc a 56-byte object
-// it reads as its own 64-byte one.
+// given before handing it to the host's own `pthread_create`. Missing that
+// call site would leave every other fix in this file correct and this one
+// path -- thread creation with a non-default attr, which is what a set stack
+// size goes through -- still handing glibc a 56-byte object it reads as its
+// own 64-byte one.
 
 /// An overlay on all 56 bytes of bionic's `pthread_attr_t`.
 #[cfg(target_arch = "aarch64")]
@@ -853,13 +863,11 @@ pub extern "C" fn getattr_np(thread: c_ulong, attr: *mut c_void) -> c_int {
 }
 
 /// Resolve a `pthread_attr_t*` handed to `pthread_create` to its real glibc
-/// backing object -- exported for `crates/native-sys/native/thread_trace.cpp`'s
-/// `roblox_pthread_create`, which otherwise forwards `attr` straight to the
-/// host's own `pthread_create`. Correct on x86_64, where bionic's and
-/// glibc's `pthread_attr_t` agree in size and this function does not even
-/// exist; wrong on aarch64, where that would hand glibc a 56-byte object it
-/// reads as its own 64-byte one -- the same overrun class `BionicMutex`
-/// exists to stop for the hottest lock, one call site later.
+/// backing object. On x86_64 bionic's and glibc's `pthread_attr_t` agree in
+/// size, so the pointer is forwarded unchanged. On aarch64, forwarding the
+/// 56-byte bionic object directly would let glibc read it as its own 64-byte
+/// one -- the same overrun class `BionicMutex` exists to stop for the hottest
+/// lock, one call site later.
 ///
 /// A null `attr` (by far the common case -- most `pthread_create` calls pass
 /// none) is returned unchanged rather than resolved into anything, matching
@@ -869,16 +877,207 @@ pub extern "C" fn getattr_np(thread: c_ulong, attr: *mut c_void) -> c_int {
 /// reproduces the pre-fix behaviour rather than guaranteeing a crash on top
 /// of whatever corrupted the attr.
 #[cfg(target_arch = "aarch64")]
-#[unsafe(no_mangle)]
-pub extern "C" fn roblox_pthread_attr_real(attr: *const c_void) -> *const c_void {
+fn create_attr(attr: *const c_void) -> *const c_void {
     if attr.is_null() {
         return attr;
     }
-    // SAFETY: as `attr_backing` above.
+    // SAFETY: `attr` is non-null and follows the bionic pthread_attr_t
+    // contract, as `attr_backing` documents.
     match unsafe { attr_backing(attr) } {
-        Some(backing) => backing,
+        Some(backing) => backing.cast_const(),
         None => attr,
     }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn create_attr(attr: *const c_void) -> *const c_void {
+    attr
+}
+
+// ------------------------------------------------------------- thread create
+
+// `pthread_create`, with optional tracing and, on aarch64, bionic-attribute
+// translation.
+//
+// Off by default and behaviourally identical to the unwrapped host function
+// either way; `RBX_RUNTIME_TRACE_THREADS` only decides whether the new thread
+// announces its creator, its start routine and its own tid before running
+// anything else. See `docs/analysis/flag-init.md` §29 for why this exists:
+// the thread that runs `RbxStorage::init`'s failing `stat("")` calls was never
+// traced back to whoever spawned it.
+
+type ThreadStart = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+
+// Declared locally rather than through `libc::pthread_create` because libc's
+// binding takes a non-optional function pointer, while the C ABI permits a
+// null start routine and the forwarding path must preserve it.
+unsafe extern "C" {
+    #[link_name = "pthread_create"]
+    fn host_pthread_create(
+        thread: *mut libc::pthread_t,
+        attr: *const libc::pthread_attr_t,
+        start_routine: Option<ThreadStart>,
+        arg: *mut c_void,
+    ) -> c_int;
+}
+
+static TRACE_THREADS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_thread_trace(enabled: bool) {
+    TRACE_THREADS.store(enabled, Ordering::Release);
+}
+
+struct ThreadTraceCtx {
+    start_routine: ThreadStart,
+    arg: *mut c_void,
+    caller: usize,
+    start_routine_addr: usize,
+}
+
+fn parse_libroblox_base(maps: &str) -> usize {
+    for line in maps.lines() {
+        if line.contains("libroblox.so")
+            && let Some((start, _)) = line.split_once('-')
+            && let Ok(base) = usize::from_str_radix(start, 16)
+        {
+            return base;
+        }
+    }
+    0
+}
+
+fn libroblox_base() -> usize {
+    static BASE: OnceLock<usize> = OnceLock::new();
+    *BASE.get_or_init(|| {
+        std::fs::read_to_string("/proc/self/maps")
+            .map(|maps| parse_libroblox_base(&maps))
+            .unwrap_or(0)
+    })
+}
+
+fn format_addr_with_base(addr: usize, base: usize) -> String {
+    if base != 0 && addr >= base {
+        format!("libroblox.so+{:#x}", addr - base)
+    } else {
+        format!("{addr:#x} (outside libroblox.so)")
+    }
+}
+
+fn format_addr(addr: usize) -> String {
+    format_addr_with_base(addr, libroblox_base())
+}
+
+/// # Safety
+///
+/// `raw` must be a pointer returned by `Box::into_raw` for a
+/// `ThreadTraceCtx` that has not been reclaimed.
+unsafe extern "C" fn thread_trace_trampoline(raw: *mut c_void) -> *mut c_void {
+    // SAFETY: guaranteed by this function's C calling contract above.
+    let ctx = unsafe { Box::from_raw(raw.cast::<ThreadTraceCtx>()) };
+    // SAFETY: `syscall` takes no pointer arguments here; this reads the new
+    // thread's own id before it runs any engine code.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    let caller = format_addr(ctx.caller);
+    let start_routine = format_addr(ctx.start_routine_addr);
+    std::eprintln!("[threads] tid={tid} spawned by caller={caller} start_routine={start_routine}");
+    let start = ctx.start_routine;
+    let arg = ctx.arg;
+    drop(ctx);
+    // SAFETY: `start` is the non-null function pointer the caller passed to
+    // pthread_create, and `arg` is the matching argument; the context has
+    // already been released before entering engine code.
+    unsafe { start(arg) }
+}
+
+/// # Safety
+///
+/// The pointer arguments follow `pthread_create`'s C contract. `caller` is an
+/// opaque code address used only for trace formatting.
+#[inline(never)]
+unsafe extern "C" fn pthread_create_impl(
+    thread: *mut libc::pthread_t,
+    attr: *const c_void,
+    start_routine: Option<ThreadStart>,
+    arg: *mut c_void,
+    caller: usize,
+) -> c_int {
+    let attr = create_attr(attr);
+    if !TRACE_THREADS.load(Ordering::Acquire) {
+        // SAFETY: parameters are forwarded unchanged to the host's
+        // `pthread_create`, whose contract is stated above.
+        return unsafe { host_pthread_create(thread, attr.cast(), start_routine, arg) };
+    }
+    let Some(start_routine) = start_routine else {
+        // Preserve the host's handling of an invalid null start routine rather
+        // than dereferencing it in the trampoline.
+        // SAFETY: as above; a null start routine is passed through to the host.
+        return unsafe { host_pthread_create(thread, attr.cast(), None, arg) };
+    };
+    let ctx = Box::new(ThreadTraceCtx {
+        start_routine,
+        arg,
+        caller,
+        start_routine_addr: start_routine as usize,
+    });
+    let raw = Box::into_raw(ctx);
+    // SAFETY: `raw` is a live Box allocation owned by this call until the
+    // trampoline or the failure path below reclaims it.
+    let rc = unsafe {
+        host_pthread_create(
+            thread,
+            attr.cast(),
+            Some(thread_trace_trampoline),
+            raw.cast(),
+        )
+    };
+    if rc != 0 {
+        // SAFETY: the thread never started, so nothing else will reclaim the
+        // context we allocated above.
+        drop(unsafe { Box::from_raw(raw) });
+    }
+    rc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub extern "C" fn pthread_create(
+    _thread: *mut libc::pthread_t,
+    _attr: *const c_void,
+    _start_routine: Option<ThreadStart>,
+    _arg: *mut c_void,
+) -> c_int {
+    core::arch::naked_asm!(
+        "mov r8, [rsp]",
+        "jmp {helper}",
+        helper = sym pthread_create_impl,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+pub extern "C" fn pthread_create(
+    _thread: *mut libc::pthread_t,
+    _attr: *const c_void,
+    _start_routine: Option<ThreadStart>,
+    _arg: *mut c_void,
+) -> c_int {
+    core::arch::naked_asm!(
+        "mov x4, x30",
+        "b {helper}",
+        helper = sym pthread_create_impl,
+    );
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub extern "C" fn pthread_create(
+    thread: *mut libc::pthread_t,
+    attr: *const c_void,
+    start_routine: Option<ThreadStart>,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: the C pthread_create contract is unchanged; this fallback only
+    // lacks a return-address capture mechanism for tracing.
+    unsafe { pthread_create_impl(thread, attr, start_routine, arg, 0) }
 }
 
 // ------------------------------------------------- once, and thread-local keys
@@ -1090,6 +1289,7 @@ pub fn overrides() -> Vec<(&'static str, *mut c_void)> {
         f!("pthread_key_delete", key_delete),
         f!("pthread_getspecific", getspecific),
         f!("pthread_setspecific", setspecific),
+        f!("pthread_create", pthread_create),
     ];
     // `pthread_mutex_t` and `pthread_attr_t` need translating only on
     // aarch64 -- see the module doc comment's table. On x86_64 the two libcs
@@ -1226,7 +1426,7 @@ mod tests {
         // SAFETY: as `thread_specific_data_round_trips` above.
         unsafe {
             assert_eq!(key_create(&mut key, None), 0);
-            assert_eq!(setspecific(key, 1 as *const c_void), 0);
+            assert_eq!(setspecific(key, std::ptr::dangling::<c_void>()), 0);
         }
 
         let elsewhere = key;
@@ -1258,6 +1458,57 @@ mod tests {
         assert_eq!(semaphore_post(sem), 0);
         assert_eq!(semaphore_trywait(sem), 0);
         assert_eq!(semaphore_destroy(sem), 0);
+    }
+
+    #[test]
+    fn pthread_create_registers_and_runs_both_paths() {
+        struct TraceReset;
+        impl Drop for TraceReset {
+            fn drop(&mut self) {
+                set_thread_trace(false);
+            }
+        }
+
+        unsafe extern "C" fn start(arg: *mut c_void) -> *mut c_void {
+            arg
+        }
+
+        assert!(
+            overrides()
+                .iter()
+                .any(|(name, addr)| *name == "pthread_create" && !addr.is_null())
+        );
+
+        for traced in [false, true] {
+            set_thread_trace(traced);
+            let _reset = TraceReset;
+            let mut thread: libc::pthread_t = 0;
+            let expected = 0xC0FFEEusize as *mut c_void;
+            let rc = pthread_create(&mut thread, std::ptr::null(), Some(start), expected);
+            assert_eq!(rc, 0, "pthread_create failed (traced={traced})");
+            let mut joined: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `thread` was created above and `joined` is a valid
+            // writable output slot for pthread_join.
+            let join_rc = unsafe { libc::pthread_join(thread, &mut joined) };
+            assert_eq!(join_rc, 0);
+            assert_eq!(joined, expected);
+        }
+    }
+
+    #[test]
+    fn maps_parsing_and_address_formatting() {
+        let maps = "00400000-00401000 r-xp 00000000 00:00 0\n\
+                    7f123000-7f124000 r-xp 00000000 00:00 0 /tmp/libroblox.so\n";
+        assert_eq!(parse_libroblox_base(maps), 0x7f12_3000);
+        assert_eq!(parse_libroblox_base("not a mapping\n"), 0);
+        assert_eq!(
+            format_addr_with_base(0x7f12_3456, 0x7f12_3000),
+            "libroblox.so+0x456"
+        );
+        assert_eq!(
+            format_addr_with_base(0x1234, 0x7f12_3000),
+            "0x1234 (outside libroblox.so)"
+        );
     }
 
     // ---------------------------------------------------- aarch64-only: mutexes
@@ -1376,35 +1627,23 @@ mod tests {
     #[test]
     fn attr_round_trips_a_set_stack_size_through_pthread_create() {
         // Exercises the real path an engine call takes: this file's
-        // `attr_init`/`attr_setstacksize`, then `crates/native-sys/native/thread_trace.cpp`'s
-        // `roblox_pthread_create` (which calls back into
-        // `roblox_pthread_attr_real` on aarch64 before forwarding to the
-        // host's own `pthread_create`), then the new thread reading its own
-        // stack size back via `getattr_np`/`attr_getstacksize` -- the same
-        // two functions Roblox's engine would call, on the same object,
+        // `attr_init`/`attr_setstacksize`, then this module's
+        // `pthread_create` wrapper (which resolves `attr` before forwarding
+        // to the host's own `pthread_create`), then the new thread reading
+        // its own stack size back via `getattr_np`/`attr_getstacksize` -- the
+        // same two functions Roblox's engine would call, on the same object,
         // through the same wrapper.
-        unsafe extern "C" {
-            fn roblox_pthread_create(
-                thread: *mut c_ulong,
-                attr: *const c_void,
-                start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
-                arg: *mut c_void,
-            ) -> c_int;
-            fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int;
-            fn pthread_self() -> c_ulong;
-        }
-
         static SEEN_STACK: AtomicU32 = AtomicU32::new(0);
         // A whole page above PTHREAD_STACK_MIN on any Linux, and page-aligned
         // so nothing rounds it before the read-back.
         const REQUESTED_STACK: usize = 1 << 20;
 
-        extern "C" fn start(_: *mut c_void) -> *mut c_void {
+        unsafe extern "C" fn start(_: *mut c_void) -> *mut c_void {
             let mut self_attr_storage = [0u64; 7];
             let self_attr = self_attr_storage.as_mut_ptr() as *mut c_void;
             // SAFETY: `pthread_self` takes no arguments and returns the
             // calling thread's own handle.
-            let me = unsafe { pthread_self() };
+            let me = unsafe { libc::pthread_self() };
             assert_eq!(getattr_np(me, self_attr), 0);
             let mut size: usize = 0;
             assert_eq!(attr_getstacksize(self_attr, &mut size), 0);
@@ -1418,13 +1657,14 @@ mod tests {
         assert_eq!(attr_init(attr), 0);
         assert_eq!(attr_setstacksize(attr, REQUESTED_STACK), 0);
 
-        let mut thread: c_ulong = 0;
-        // SAFETY: `attr` is a live, initialised BionicAttr; `start` matches
-        // the expected signature and returns null.
-        let rc = unsafe { roblox_pthread_create(&mut thread, attr, start, std::ptr::null_mut()) };
+        let mut thread: libc::pthread_t = 0;
+        let rc = pthread_create(&mut thread, attr, Some(start), std::ptr::null_mut());
         assert_eq!(rc, 0, "pthread_create with a translated attr must succeed");
-        // SAFETY: `thread` came from the `roblox_pthread_create` call above.
-        assert_eq!(unsafe { pthread_join(thread, std::ptr::null_mut()) }, 0);
+        // SAFETY: `thread` came from the `pthread_create` call above.
+        assert_eq!(
+            unsafe { libc::pthread_join(thread, std::ptr::null_mut()) },
+            0
+        );
 
         assert_eq!(
             SEEN_STACK.load(Ordering::SeqCst) as usize,

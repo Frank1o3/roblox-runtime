@@ -43,17 +43,16 @@
 
 use std::ffi::c_void;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use roblox_audio::aaudio::stream as aa;
-use roblox_audio::backend::capture::{live_capture_streams, CaptureRequest, CaptureStream};
+use roblox_audio::backend::capture::{CaptureRequest, CaptureStream, live_capture_streams};
 use roblox_audio::backend::enumerate_devices;
 use roblox_audio::opensles::{
-    get_engine, get_mix, get_player, get_recorder, sl_create_engine, EngineObject,
-    PlayerIid, RecorderIid, SlInterfaceRequest, SlLocator,
-    SlPcmFormat,
+    EngineObject, PlayerIid, RecorderIid, SlInterfaceRequest, SlLocator, SlPcmFormat, get_engine,
+    get_mix, get_player, get_recorder, sl_create_engine,
 };
 use roblox_audio::opensles::{
     android_configuration, android_simple_buffer_queue, engine, play as sl_play, record, volume,
@@ -77,7 +76,11 @@ struct Flags {
 }
 
 fn parse_args(args: &[String]) -> Flags {
-    let mut flags = Flags { seconds: 3.0, amplitude: 1.0 / 512.0, hz: 440.0 };
+    let mut flags = Flags {
+        seconds: 3.0,
+        amplitude: 1.0 / 512.0,
+        hz: 440.0,
+    };
     let mut i = 0;
     while i < args.len() {
         let value = |i: &mut usize| {
@@ -145,19 +148,22 @@ fn cmd_devices() -> i32 {
             "  id={} {}{} name='{}' description='{}' nick='{}' object.path='{}'",
             device.id,
             if device.is_source { "source" } else { "sink  " },
-            if device.is_default { " DEFAULT" } else { "        " },
+            if device.is_default {
+                " DEFAULT"
+            } else {
+                "        "
+            },
             device.node_name,
             device.description,
             device.nick,
             device.object_path,
         );
     }
-    mark!("live_capture_streams after enumeration = {}", live_capture_streams());
-    if devices.is_empty() {
-        1
-    } else {
-        0
-    }
+    mark!(
+        "live_capture_streams after enumeration = {}",
+        live_capture_streams()
+    );
+    if devices.is_empty() { 1 } else { 0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -171,7 +177,10 @@ fn create_engine() -> Option<Arc<EngineObject>> {
     let result = sl_create_engine(
         Some(&mut engine_opt),
         0,
-        &[SlInterfaceRequest { iid: engine(), required: true }],
+        &[SlInterfaceRequest {
+            iid: engine(),
+            required: true,
+        }],
     );
     mark!("slCreateEngine -> {result}");
     let object = get_engine(engine_opt?)?;
@@ -184,7 +193,10 @@ fn create_engine() -> Option<Arc<EngineObject>> {
         mark!("engine GetInterface(SL_IID_ENGINE) -> failure");
         return None;
     }
-    mark!("engine GetInterface(SL_IID_ENGINE) -> {}", SL_RESULT_SUCCESS);
+    mark!(
+        "engine GetInterface(SL_IID_ENGINE) -> {}",
+        SL_RESULT_SUCCESS
+    );
     Some(object)
 }
 
@@ -303,15 +315,28 @@ fn cmd_play(flags: &Flags, silent: bool) -> i32 {
             channel_mask: 0x1 | 0x2, // FRONT_LEFT | FRONT_RIGHT
             endianness: SL_BYTEORDER_LITTLEENDIAN,
         },
-        &SlLocator::OutputMix { mix: Some(mix_handle) },
+        &SlLocator::OutputMix {
+            mix: Some(mix_handle),
+        },
         &[
-            SlInterfaceRequest { iid: android_simple_buffer_queue(), required: true },
-            SlInterfaceRequest { iid: volume(), required: true },
-            SlInterfaceRequest { iid: android_configuration(), required: false },
+            SlInterfaceRequest {
+                iid: android_simple_buffer_queue(),
+                required: true,
+            },
+            SlInterfaceRequest {
+                iid: volume(),
+                required: true,
+            },
+            SlInterfaceRequest {
+                iid: android_configuration(),
+                required: false,
+            },
         ],
     );
     mark!("CreateAudioPlayer -> {create_result}");
-    let Some(player_handle) = player else { return 1 };
+    let Some(player_handle) = player else {
+        return 1;
+    };
     let player_object = get_player(player_handle).unwrap();
     if player_object.realize() != SL_RESULT_SUCCESS {
         mark!("player Realize -> failure");
@@ -329,7 +354,10 @@ fn cmd_play(flags: &Flags, silent: bool) -> i32 {
         mark!("player GetInterface(SL_IID_ANDROIDSIMPLEBUFFERQUEUE) -> failure");
         return 1;
     }
-    mark!("player GetInterface(SL_IID_ANDROIDSIMPLEBUFFERQUEUE) -> {}", SL_RESULT_SUCCESS);
+    mark!(
+        "player GetInterface(SL_IID_ANDROIDSIMPLEBUFFERQUEUE) -> {}",
+        SL_RESULT_SUCCESS
+    );
 
     // The tone table and the four 10 ms buffers, leaked: the audio thread
     // reads them and nothing frees them.
@@ -344,13 +372,16 @@ fn cmd_play(flags: &Flags, silent: bool) -> i32 {
     for (i, cell) in TONE_PTRS.iter().enumerate() {
         // SAFETY: the buffer is leaked and every byte is written from the
         // tone table before anything reads it.
-        let buffer: *mut u8 =
-            Box::leak(vec![0u8; buffer_bytes].into_boxed_slice()).as_mut_ptr();
+        let buffer: *mut u8 = Box::leak(vec![0u8; buffer_bytes].into_boxed_slice()).as_mut_ptr();
         cell.store(buffer as u64, Ordering::Release);
         // SAFETY: both pointers valid for `buffer_bytes`; `i * buffer_bytes +
         // buffer_bytes <= table.len()`.
         unsafe {
-            std::ptr::copy_nonoverlapping(table.as_ptr().add(i * buffer_bytes), buffer, buffer_bytes);
+            std::ptr::copy_nonoverlapping(
+                table.as_ptr().add(i * buffer_bytes),
+                buffer,
+                buffer_bytes,
+            );
         }
     }
 
@@ -359,13 +390,22 @@ fn cmd_play(flags: &Flags, silent: bool) -> i32 {
     // Initial fill and enqueue of all four buffers.
     for cell in &TONE_PTRS {
         // SAFETY: leaked above and filled from the tone table.
-        let result = unsafe { player_object.enqueue(cell.load(Ordering::Acquire) as *const u8, buffer_bytes as u32) };
+        let result = unsafe {
+            player_object.enqueue(
+                cell.load(Ordering::Acquire) as *const u8,
+                buffer_bytes as u32,
+            )
+        };
         if result != SL_RESULT_SUCCESS {
             mark!("Enqueue -> {result}");
         }
     }
 
-    mark!("PLAY-BEGIN {label} {:.0} Hz amplitude {:.5}", flags.hz, amplitude);
+    mark!(
+        "PLAY-BEGIN {label} {:.0} Hz amplitude {:.5}",
+        flags.hz,
+        amplitude
+    );
     let result = player_object.set_play_state(SL_PLAYSTATE_PLAYING);
     mark!("SetPlayState(PLAYING) -> {result}");
     std::thread::sleep(Duration::from_secs_f64(flags.seconds));
@@ -376,11 +416,7 @@ fn cmd_play(flags: &Flags, silent: bool) -> i32 {
 
     player_object.destroy();
     get_mix(mix_handle).unwrap().destroy(mix_handle);
-    if drains > 0 {
-        0
-    } else {
-        1
-    }
+    if drains > 0 { 0 } else { 1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,8 +491,14 @@ fn cmd_record(flags: &Flags) -> i32 {
             endianness: SL_BYTEORDER_LITTLEENDIAN,
         },
         &[
-            SlInterfaceRequest { iid: android_simple_buffer_queue(), required: true },
-            SlInterfaceRequest { iid: android_configuration(), required: false },
+            SlInterfaceRequest {
+                iid: android_simple_buffer_queue(),
+                required: true,
+            },
+            SlInterfaceRequest {
+                iid: android_configuration(),
+                required: false,
+            },
         ],
     );
     mark!(
@@ -494,9 +536,15 @@ fn cmd_record(flags: &Flags) -> i32 {
     // the pause is long enough for a pw-dump sampler to catch it.
     BUFFERS_FILLED.store(0, Ordering::Release);
     PEAK_SAMPLE.store(0, Ordering::Release);
-    mark!("IDLE-BEGIN realized, not recording (capture streams open: {})", live_capture_streams());
+    mark!(
+        "IDLE-BEGIN realized, not recording (capture streams open: {})",
+        live_capture_streams()
+    );
     std::thread::sleep(Duration::from_millis(3000));
-    mark!("IDLE-END (capture streams open: {})", live_capture_streams());
+    mark!(
+        "IDLE-END (capture streams open: {})",
+        live_capture_streams()
+    );
 
     recorder_object.absq_register_callback(Some(buffer_filled), recorder_handle as *mut c_void);
 
@@ -510,11 +558,17 @@ fn cmd_record(flags: &Flags) -> i32 {
     }
     // SAFETY: both buffers were leaked above and stay valid for the run.
     unsafe {
-        let r = recorder_object.enqueue(REC_BUFFERS[0].load(Ordering::Acquire) as *mut u8, REC_BUFFER_BYTES as u32);
+        let r = recorder_object.enqueue(
+            REC_BUFFERS[0].load(Ordering::Acquire) as *mut u8,
+            REC_BUFFER_BYTES as u32,
+        );
         if r != SL_RESULT_SUCCESS {
             mark!("Enqueue -> {r}");
         }
-        let r = recorder_object.enqueue(REC_BUFFERS[1].load(Ordering::Acquire) as *mut u8, REC_BUFFER_BYTES as u32);
+        let r = recorder_object.enqueue(
+            REC_BUFFERS[1].load(Ordering::Acquire) as *mut u8,
+            REC_BUFFER_BYTES as u32,
+        );
         if r != SL_RESULT_SUCCESS {
             mark!("Enqueue -> {r}");
         }
@@ -540,7 +594,10 @@ fn cmd_record(flags: &Flags) -> i32 {
         live_capture_streams()
     );
     std::thread::sleep(Duration::from_millis(3000));
-    mark!("PAUSED-SETTLED (capture streams open: {})", live_capture_streams());
+    mark!(
+        "PAUSED-SETTLED (capture streams open: {})",
+        live_capture_streams()
+    );
 
     let result = recorder_object.set_record_state(SL_RECORDSTATE_RECORDING);
     mark!(
@@ -555,20 +612,22 @@ fn cmd_record(flags: &Flags) -> i32 {
         live_capture_streams()
     );
     std::thread::sleep(Duration::from_millis(3000));
-    mark!("STOPPED-SETTLED (capture streams open: {})", live_capture_streams());
+    mark!(
+        "STOPPED-SETTLED (capture streams open: {})",
+        live_capture_streams()
+    );
 
     let filled = BUFFERS_FILLED.load(Ordering::Acquire);
     let peak = PEAK_SAMPLE.load(Ordering::Acquire);
     mark!("buffers filled from the microphone: {filled}, peak sample {peak} of 32767");
 
     recorder_object.destroy();
-    mark!("recorder destroyed (capture streams open: {})", live_capture_streams());
+    mark!(
+        "recorder destroyed (capture streams open: {})",
+        live_capture_streams()
+    );
 
-    if live_capture_streams() == 0 {
-        0
-    } else {
-        1
-    }
+    if live_capture_streams() == 0 { 0 } else { 1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -601,10 +660,15 @@ fn cmd_record_interlock() -> i32 {
             channel_mask: 0x4,
             endianness: SL_BYTEORDER_LITTLEENDIAN,
         },
-        &[SlInterfaceRequest { iid: android_simple_buffer_queue(), required: true }],
+        &[SlInterfaceRequest {
+            iid: android_simple_buffer_queue(),
+            required: true,
+        }],
     );
     mark!("CreateAudioRecorder -> {create_result}");
-    let Some(recorder_handle) = recorder else { return 1 };
+    let Some(recorder_handle) = recorder else {
+        return 1;
+    };
     let recorder_object = get_recorder(recorder_handle).unwrap();
     if recorder_object.realize() != SL_RESULT_SUCCESS {
         return 1;
@@ -626,7 +690,10 @@ fn cmd_record_interlock() -> i32 {
 
     let second = CaptureStream::open(
         "",
-        CaptureRequest { sample_rate: Some(48_000), channels: Some(1) },
+        CaptureRequest {
+            sample_rate: Some(48_000),
+            channels: Some(1),
+        },
     );
     let count = live_capture_streams();
     mark!(
@@ -637,7 +704,9 @@ fn cmd_record_interlock() -> i32 {
         }
     );
     if second.is_ok() || count != 1 {
-        mark!("FAIL: a second capture stream opened while the first was still recording -- the interlock did not hold");
+        mark!(
+            "FAIL: a second capture stream opened while the first was still recording -- the interlock did not hold"
+        );
         recorder_object.destroy();
         return 1;
     }
@@ -653,7 +722,10 @@ fn cmd_record_interlock() -> i32 {
 
     let retry = CaptureStream::open(
         "",
-        CaptureRequest { sample_rate: Some(48_000), channels: Some(1) },
+        CaptureRequest {
+            sample_rate: Some(48_000),
+            channels: Some(1),
+        },
     );
     let count = live_capture_streams();
     mark!(
@@ -667,7 +739,10 @@ fn cmd_record_interlock() -> i32 {
     if let Ok(mut second) = retry {
         second.close();
     }
-    mark!("second closed (capture streams open: {})", live_capture_streams());
+    mark!(
+        "second closed (capture streams open: {})",
+        live_capture_streams()
+    );
 
     recorder_object.destroy();
     ok &= live_capture_streams() == 0;
@@ -710,9 +785,14 @@ fn cmd_record_selfstop() -> i32 {
             channel_mask: 0x4,
             endianness: SL_BYTEORDER_LITTLEENDIAN,
         },
-        &[SlInterfaceRequest { iid: android_simple_buffer_queue(), required: true }],
+        &[SlInterfaceRequest {
+            iid: android_simple_buffer_queue(),
+            required: true,
+        }],
     );
-    let Some(recorder_handle) = recorder else { return 1 };
+    let Some(recorder_handle) = recorder else {
+        return 1;
+    };
     let recorder_object = get_recorder(recorder_handle).unwrap();
     if recorder_object.realize() != SL_RESULT_SUCCESS {
         return 1;
@@ -797,7 +877,9 @@ unsafe extern "C" fn selfstop_callback(queue: usize, _context: *mut c_void) {
     if n > 20 {
         return; // recorder is gone; nothing to re-enqueue into
     }
-    let Some(recorder) = get_recorder(queue) else { return };
+    let Some(recorder) = get_recorder(queue) else {
+        return;
+    };
     let buffer = SELFSTOP_BUFFERS
         .get((SELFSTOP_NEXT.fetch_add(1, Ordering::AcqRel) as usize) % 2)
         .map(|cell| cell.load(Ordering::Acquire))
@@ -824,8 +906,12 @@ fn aaudio_drain(stream: aa::StreamHandle, seconds: f64, burst: i32, frames: &mut
     let mut buffer = vec![0i16; burst.max(1) as usize * 2];
     while Instant::now() < deadline {
         // The read target is ours and outlives the call.
-        let got =
-            aa::read_stream(stream, buffer.as_mut_ptr() as *mut c_void, burst, 100_000_000);
+        let got = aa::read_stream(
+            stream,
+            buffer.as_mut_ptr() as *mut c_void,
+            burst,
+            100_000_000,
+        );
         if got < 0 {
             mark!("READ FAILED -> {got}");
             return -1.0;
@@ -896,9 +982,15 @@ fn cmd_aaudio_record(flags: &Flags) -> i32 {
         ok = false;
     }
 
-    mark!("IDLE-BEGIN opened, not started (capture streams open: {})", live_capture_streams());
+    mark!(
+        "IDLE-BEGIN opened, not started (capture streams open: {})",
+        live_capture_streams()
+    );
     std::thread::sleep(Duration::from_millis(3000));
-    mark!("IDLE-END (capture streams open: {})", live_capture_streams());
+    mark!(
+        "IDLE-END (capture streams open: {})",
+        live_capture_streams()
+    );
     if live_capture_streams() != 0 {
         mark!("FAIL a microphone appeared while the stream was merely open");
         ok = false;
@@ -927,7 +1019,9 @@ fn cmd_aaudio_record(flags: &Flags) -> i32 {
         mark!("FAIL far fewer frames than the reported rate implies");
         ok = false;
     }
-    mark!("SIGNAL peak {peak:.5} of full scale (0.00000 means the source was silent, which is not the same as the path working)");
+    mark!(
+        "SIGNAL peak {peak:.5} of full scale (0.00000 means the source was silent, which is not the same as the path working)"
+    );
 
     let result = aa::request_pause(stream);
     mark!(
@@ -935,7 +1029,10 @@ fn cmd_aaudio_record(flags: &Flags) -> i32 {
         live_capture_streams()
     );
     std::thread::sleep(Duration::from_millis(3000));
-    mark!("PAUSED-SETTLED (capture streams open: {})", live_capture_streams());
+    mark!(
+        "PAUSED-SETTLED (capture streams open: {})",
+        live_capture_streams()
+    );
     if live_capture_streams() != 0 {
         mark!("FAIL pause left the microphone open");
         ok = false;
@@ -960,7 +1057,10 @@ fn cmd_aaudio_record(flags: &Flags) -> i32 {
         live_capture_streams()
     );
     std::thread::sleep(Duration::from_millis(3000));
-    mark!("STOPPED-SETTLED (capture streams open: {})", live_capture_streams());
+    mark!(
+        "STOPPED-SETTLED (capture streams open: {})",
+        live_capture_streams()
+    );
     if live_capture_streams() != 0 {
         mark!("FAIL stop left the microphone open");
         ok = false;
@@ -1044,8 +1144,7 @@ fn cmd_aaudio_play(flags: &Flags) -> i32 {
 
     let ok = rate > 0
         && frames > 0
-        && ((frames as f64 / flags.seconds - f64::from(rate)).abs()
-            < f64::from(rate) * 0.05);
+        && ((frames as f64 / flags.seconds - f64::from(rate)).abs() < f64::from(rate) * 0.05);
     if ok {
         mark!("AAUDIO-PLAYBACK PASS");
         0
@@ -1105,7 +1204,10 @@ fn cmd_aaudio_record_never() -> i32 {
         return 1;
     }
 
-    mark!("NEVER-RECORD opened (capture streams open: {})", live_capture_streams());
+    mark!(
+        "NEVER-RECORD opened (capture streams open: {})",
+        live_capture_streams()
+    );
     std::thread::sleep(Duration::from_millis(2000));
     let during = live_capture_streams();
     let result = aa::close_stream(stream);

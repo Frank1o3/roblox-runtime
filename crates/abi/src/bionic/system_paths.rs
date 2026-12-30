@@ -46,6 +46,7 @@ fn remap_with_root(path: &CStr, root: &[u8]) -> Option<CString> {
 
 fn trace_path(call: &str, path: *const c_char, result: impl std::fmt::Display) {
     if TRACE_PATHS.load(Ordering::Acquire) {
+        // SAFETY: `SYS_gettid` takes no arguments and returns the caller's tid.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
         let shown = if path.is_null() {
             "(null)".into()

@@ -57,6 +57,7 @@ pub enum JniError {
     WrongThread,
     UnknownReference,
     ReferenceNotLocal,
+    ClearedWeakReference,
 }
 
 impl fmt::Display for JniError {
@@ -73,6 +74,7 @@ impl fmt::Display for JniError {
             Self::WrongThread => f.write_str("JNI environment belongs to a different thread"),
             Self::UnknownReference => f.write_str("unknown JNI object reference"),
             Self::ReferenceNotLocal => f.write_str("JNI reference is not local to this thread"),
+            Self::ClearedWeakReference => f.write_str("JNI weak global reference has been cleared"),
         }
     }
 }
@@ -194,6 +196,8 @@ struct ObjectRecord {
     value: ObjectValue,
     identity: u64,
     global: bool,
+    weak: bool,
+    cleared: bool,
 }
 
 #[derive(Default)]

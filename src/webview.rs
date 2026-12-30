@@ -238,6 +238,8 @@ fn subscribe_raw_rust(
     // export. These class, String and callback references were all allocated
     // by the active Rust VM and are passed with that VM's JNIEnv.
     let subscribe: Subscribe = unsafe { std::mem::transmute(native) };
+    // SAFETY: `subscribe` is the engine's doSubscribeRaw export with the
+    // expected JNI signature, called with valid VM references.
     let connection = unsafe { subscribe(env, class, message_id_ref, callback, 0) };
     if connection.is_null() {
         Err("doSubscribeRaw returned null".into())

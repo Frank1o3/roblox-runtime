@@ -41,6 +41,8 @@ use std::ffi::CString;
 
 pub fn resolve_runtime_libc(name: &str) -> Option<usize> {
     let c_name = CString::new(name).ok()?;
+    // SAFETY: `c_name` is NUL-terminated and `RTLD_DEFAULT` is a valid lookup
+    // handle on Linux.
     let addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_name.as_ptr()) };
     if !addr.is_null() {
         Some(addr as usize)
@@ -206,30 +208,30 @@ impl MappedLibrary {
             let relas = image.relocations().map_err(|e| Error::Elf(e.to_string()))?;
             let resolver = ScopedResolver::new(&scope, &image.dynsyms);
             for relocation in relas.iter().filter(|r| r.kind.writes_symbol_address()) {
-                if resolver.resolve_symbol(relocation.sym_index).is_none() {
-                    if let Some(symbol) = image.dynsyms.get(relocation.sym_index as usize) {
-                        if !symbol.name.is_empty() && !placeholders.contains_key(&symbol.name) {
-                            if let Some(libc_addr) = resolve_runtime_libc(&symbol.name) {
-                                placeholders.insert(symbol.name.clone(), libc_addr as u64);
-                                continue;
-                            }
-                            let kind_str = match symbol.sym_type {
-                                1 => "variable",
-                                2 | 10 => "function",
-                                6 => "thread-local variable",
-                                _ => "symbol",
-                            };
-                            eprintln!(
-                                "[linker] unimplemented {kind_str}: {} (object: {}); creating placeholder",
-                                symbol.name, object.soname
-                            );
-                            let placeholder_addr = match symbol.sym_type {
-                                1 => stub::get_or_create_variable_placeholder(&symbol.name),
-                                _ => stub::get_or_create_function_stub(&symbol.name),
-                            };
-                            placeholders.insert(symbol.name.clone(), placeholder_addr as u64);
-                        }
+                if resolver.resolve_symbol(relocation.sym_index).is_none()
+                    && let Some(symbol) = image.dynsyms.get(relocation.sym_index as usize)
+                    && !symbol.name.is_empty()
+                    && !placeholders.contains_key(&symbol.name)
+                {
+                    if let Some(libc_addr) = resolve_runtime_libc(&symbol.name) {
+                        placeholders.insert(symbol.name.clone(), libc_addr as u64);
+                        continue;
                     }
+                    let kind_str = match symbol.sym_type {
+                        1 => "variable",
+                        2 | 10 => "function",
+                        6 => "thread-local variable",
+                        _ => "symbol",
+                    };
+                    eprintln!(
+                        "[linker] unimplemented {kind_str}: {} (object: {}); creating placeholder",
+                        symbol.name, object.soname
+                    );
+                    let placeholder_addr = match symbol.sym_type {
+                        1 => stub::get_or_create_variable_placeholder(&symbol.name),
+                        _ => stub::get_or_create_function_stub(&symbol.name),
+                    };
+                    placeholders.insert(symbol.name.clone(), placeholder_addr as u64);
                 }
             }
         }
@@ -297,7 +299,12 @@ impl MappedLibrary {
     }
 
     /// Execute dependency constructors and then the root object's constructors
-    /// once. The caller must first prepare the Android services they use.
+    /// once.
+    ///
+    /// # Safety
+    ///
+    /// The caller must first prepare the Android services the constructors use
+    /// and ensure all mapped code and data relocations are valid for execution.
     pub unsafe fn run_constructors(&mut self) {
         if self.constructors_run {
             return;

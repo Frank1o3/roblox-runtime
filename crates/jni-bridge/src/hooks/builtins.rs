@@ -1,12 +1,12 @@
 // Small Java-side behaviors used during the observed startup path.
 use std::net::UdpSocket;
+use std::path::Path;
 use std::time::Instant;
 
 static STARTUP_BOOTSTRAP: Mutex<Option<extern "C" fn()>> = Mutex::new(None);
 static TEXT_BOX_INFO: OnceLock<Mutex<HashMap<jnivm::ObjectId, NativeTextBoxInfo>>> =
     OnceLock::new();
-static MOTION_EVENTS: OnceLock<Mutex<HashMap<jnivm::ObjectId, MotionEventData>>> =
-    OnceLock::new();
+static MOTION_EVENTS: OnceLock<Mutex<HashMap<jnivm::ObjectId, MotionEventData>>> = OnceLock::new();
 static KEY_EVENTS: OnceLock<Mutex<HashMap<jnivm::ObjectId, KeyEventData>>> = OnceLock::new();
 static COOKIE_HOST_SINK: Mutex<Option<unsafe extern "C" fn(*const std::ffi::c_char)>> =
     Mutex::new(None);
@@ -59,10 +59,10 @@ pub(crate) struct MotionEventData {
 
 impl MotionEventData {
     fn pointer_at(&self, index: i32) -> MotionPointer {
-        if index >= 0 {
-            if let Some(pointer) = self.pointers.get(index as usize) {
-                return *pointer;
-            }
+        if index >= 0
+            && let Some(pointer) = self.pointers.get(index as usize)
+        {
+            return *pointer;
         }
         self.pointers.first().copied().unwrap_or(MotionPointer {
             id: 0,
@@ -137,7 +137,11 @@ pub(crate) struct NativeTextBoxInfo {
     pub(crate) return_key_type: i32,
     pub(crate) manual_focus_release: i32,
     pub(crate) text_wrapped: i32,
-    pub(crate) z14: i32,
+    pub(crate) editable: i32,
+    pub(crate) padding_left: f32,
+    pub(crate) padding_top: f32,
+    pub(crate) padding_right: f32,
+    pub(crate) padding_bottom: f32,
 }
 
 /// Install the runtime-owned startup callback for the Rust VM's Java-side
@@ -222,22 +226,14 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
     let user = vm
         .register_class("com/roblox/engine/jni/user/NativeUserJavaInterface")
         .map_err(|error| error.to_string())?;
-    for method_name in ["getUserId"] {
-        install_builtin(vm, user, method_name, "()J", user_id_hook)?;
-    }
+    install_builtin(vm, user, "getUserId", "()J", user_id_hook)?;
     for (method_name, handler) in [
         ("getIsUnder13", user_under13_hook as jnivm::MethodHandler),
         ("getHasRobloxSubscription", user_subscription_hook),
     ] {
         install_builtin(vm, user, method_name, "()Z", handler)?;
     }
-    install_builtin(
-        vm,
-        user,
-        "getMembershipType",
-        "()I",
-        user_membership_hook,
-    )?;
+    install_builtin(vm, user, "getMembershipType", "()I", user_membership_hook)?;
     for (method_name, handler) in [
         ("getUsername", user_username_hook as jnivm::MethodHandler),
         ("getDisplayName", user_display_name_hook),
@@ -350,6 +346,17 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         no_hardware_codec,
     )?;
 
+    let local_storage = vm
+        .register_class("com/roblox/client/LocalStorageManager")
+        .map_err(|error| error.to_string())?;
+    install_instance_builtin(
+        vm,
+        local_storage,
+        "getAllocatableBytes",
+        "()J",
+        local_storage_allocatable_bytes,
+    )?;
+
     let network_utils = vm
         .register_class("com/roblox/engine/jni/util/NetworkUtils")
         .map_err(|error| error.to_string())?;
@@ -444,9 +451,9 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
     install_instance_builtin(vm, invalid, "bootstrapTheApp", "()V", invalid_bootstrap)?;
 
     // GameActivity is the object the runtime supplies to
-    // initializeNativeCode. The experimental backend constructs it in this
-    // VM, so these same startup answers must also be available under its real
-    // class instead of relying on libjnivm's separate Invalid fallback.
+    // initializeNativeCode. The backend constructs it in this VM, so these
+    // same startup answers must also be available under its real class instead
+    // of relying only on the Invalid fallback.
     let game_activity = vm
         .register_class("com/google/androidgamesdk/GameActivity")
         .map_err(|error| error.to_string())?;
@@ -626,6 +633,11 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
             native_helper_flags_loaded,
         ),
         (
+            "gameActivity_getShellFlagKeys",
+            "()[Ljava/lang/String;",
+            native_helper_shell_flag_keys,
+        ),
+        (
             "gameActivity_onAppReady",
             "(Ljava/lang/String;)V",
             native_helper_app_ready,
@@ -664,6 +676,16 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
             "gameActivity_onEngineInitialized",
             "()V",
             native_helper_engine_initialized,
+        ),
+        (
+            "gameActivity_onHomePageLoaded",
+            "()V",
+            native_helper_home_page_loaded,
+        ),
+        (
+            "gameActivity_onHomePageInteractive",
+            "()V",
+            native_helper_home_page_interactive,
         ),
         (
             "gameActivity_onDidLogOutReceived",
@@ -735,12 +757,33 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
     }
     install_native_text_box_info(vm)?;
 
+    // This APK method is a static Kotlin callback. The Android version removes
+    // a matching pending OTA promotion and records telemetry; this desktop
+    // runtime has no Android OTA state or telemetry owner, so it accepts the
+    // notification without mutating unrelated runtime state.
+    let ota_config = vm
+        .register_class("com/roblox/client/scheduledwork/OtaConfigHandler")
+        .map_err(|error| error.to_string())?;
+    install_builtin(
+        vm,
+        ota_config,
+        "onPatchLoadedFromNative",
+        "(Ljava/lang/String;JJ)V",
+        native_helper_ota_patch_loaded,
+    )?;
+
     // Register the Java classes and fields backed by values above so these
     // intentional implementations do not surface as placeholder lookups.
     let string_class = vm
         .register_class("java/lang/String")
         .map_err(|error| error.to_string())?;
-    let _ = string_class;
+    install_instance_builtin(
+        vm,
+        string_class,
+        "getBytes",
+        "(Ljava/lang/String;)[B",
+        java_string_get_bytes,
+    )?;
     let java_object = vm
         .register_class("java/lang/Object")
         .map_err(|error| error.to_string())?;
@@ -879,7 +922,11 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         .register_class("android/view/MotionEvent")
         .map_err(|e| e.to_string())?;
     for (name, descriptor, handler) in [
-        ("getDeviceId", "()I", motion_get_device_id as jnivm::MethodHandler),
+        (
+            "getDeviceId",
+            "()I",
+            motion_get_device_id as jnivm::MethodHandler,
+        ),
         ("getSource", "()I", motion_get_source),
         ("getAction", "()I", motion_get_action),
         ("getEventTime", "()J", motion_get_event_time),
@@ -908,7 +955,11 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         .register_class("android/view/KeyEvent")
         .map_err(|e| e.to_string())?;
     for (name, descriptor, handler) in [
-        ("getDeviceId", "()I", key_get_device_id as jnivm::MethodHandler),
+        (
+            "getDeviceId",
+            "()I",
+            key_get_device_id as jnivm::MethodHandler,
+        ),
         ("getSource", "()I", key_get_source),
         ("getAction", "()I", key_get_action),
         ("getEventTime", "()J", key_get_event_time),
@@ -947,15 +998,21 @@ fn install_builtin_methods(vm: &Vm) -> Result<(), String> {
         "com/roblox/engine/jni/memstorage/Connection",
         "com/roblox/universalapp/messagebus/Connection",
         "com/roblox/client/flags/FlagJniInterface",
+        "com/roblox/engine/jni/NativeSettingsInterface",
+        "com/roblox/client/JNIAAssetManagerSetup",
+        "com/roblox/client/startup/MainGameActivity",
+        "com/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks",
+        "com/roblox/protocols/webview/WebViewProtocol",
+        "com/roblox/engine/jni/NativeInputInterface",
+        "[Ljava/lang/String;",
     ] {
         vm.register_class(class_name)
             .map_err(|error| error.to_string())?;
     }
 
-    // roblox-runtime's message-bus bridge implements this factory in C++ and keeps
-    // the returned native pointer with the Connection object. Keep that
-    // constructor in the selected Rust VM too; otherwise each webview
-    // subscription crosses into the companion VM just to create its wrapper.
+    // roblox-runtime keeps the native pointer returned by this factory with the
+    // Connection object. Install the constructor in the Rust VM so each webview
+    // subscription creates its wrapper in the same VM.
     let connection = vm
         .find_or_define_class("com/roblox/universalapp/messagebus/Connection")
         .map_err(|error| error.to_string())?;
@@ -1010,6 +1067,14 @@ fn native_purchase_unavailable(
     JniValue::Void
 }
 
+fn native_helper_ota_patch_loaded(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    JniValue::Void
+}
+
 fn messagebus_connection_init(
     vm: &Vm,
     _receiver: Option<jnivm::ObjectId>,
@@ -1056,7 +1121,7 @@ fn system_identity_hash_code(
 
 /// The APK's Kotlin `PlatformSystemDialogHandler` is an object singleton.
 /// Keep its observed `INSTANCE` field non-null; dialog behavior is not modeled
-/// here because the C++ compatibility runtime has no implementation for it.
+/// here.
 fn install_system_dialog_singleton(vm: &Vm) -> Result<(), String> {
     const CLASS_NAME: &str = "com/roblox/protocols/systemdialog/PlatformSystemDialogHandler";
     let class = vm
@@ -1225,6 +1290,13 @@ fn install_native_text_box_info(vm: &Vm) -> Result<(), String> {
         "<init>",
         "(FFFFFZIIIIIIZZZ)Lcom/roblox/engine/jni/model/NativeTextBoxInfo;",
         native_text_box_info_init,
+    )?;
+    install_builtin(
+        vm,
+        class,
+        "<init>",
+        "(FFFFFZIIIIIIZZZFFFF)Lcom/roblox/engine/jni/model/NativeTextBoxInfo;",
+        native_text_box_info_init,
     )
 }
 
@@ -1277,6 +1349,81 @@ fn native_text_box_info_init(
         .insert(object, info);
     textbox_last_built(info);
     JniValue::Object(Some(object))
+}
+
+fn java_string_get_bytes(
+    vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
+    let Some(receiver) = receiver else {
+        return JniValue::Object(None);
+    };
+    let Some(JniValue::Object(Some(charset_object))) = args.first() else {
+        return JniValue::Object(None);
+    };
+    let env = attached_thread_env(vm);
+    let Ok(jnivm::ObjectValue::String(units)) = vm.object_value(&env, receiver) else {
+        return JniValue::Object(None);
+    };
+    let Ok(jnivm::ObjectValue::String(charset_units)) = vm.object_value(&env, *charset_object)
+    else {
+        return JniValue::Object(None);
+    };
+    let charset = String::from_utf16_lossy(&charset_units);
+    let Some(bytes) = encode_java_string(&units, &charset) else {
+        eprintln!("[jnivm] String.getBytes received unsupported charset {charset:?}");
+        return JniValue::Object(None);
+    };
+    let Ok(array_class) = vm.find_or_define_class("[B") else {
+        return JniValue::Object(None);
+    };
+    match vm.new_local_object(
+        &env,
+        array_class,
+        jnivm::ObjectValue::ByteArray(bytes.into_iter().map(|byte| byte as i8).collect()),
+    ) {
+        Ok(array) => JniValue::Object(Some(array)),
+        Err(error) => {
+            eprintln!("[jnivm] String.getBytes could not allocate its byte array: {error}");
+            JniValue::Object(None)
+        }
+    }
+}
+
+fn encode_java_string(units: &[u16], charset: &str) -> Option<Vec<u8>> {
+    let normalized = charset
+        .trim()
+        .to_ascii_uppercase()
+        .replace(['-', '_'], "");
+    match normalized.as_str() {
+        "UTF8" => Some(String::from_utf16_lossy(units).into_bytes()),
+        "USASCII" | "ASCII" => Some(
+            char::decode_utf16(units.iter().copied())
+                .map(|character| match character {
+                    Ok(character) if character.is_ascii() => character as u8,
+                    _ => b'?',
+                })
+                .collect(),
+        ),
+        "ISO88591" | "LATIN1" => Some(
+            char::decode_utf16(units.iter().copied())
+                .map(|character| match character {
+                    Ok(character) if (character as u32) <= u8::MAX as u32 => character as u8,
+                    _ => b'?',
+                })
+                .collect(),
+        ),
+        "UTF16" => {
+            let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+            bytes.extend_from_slice(&[0xfe, 0xff]);
+            bytes.extend(units.iter().flat_map(|unit| unit.to_be_bytes()));
+            Some(bytes)
+        }
+        "UTF16BE" => Some(units.iter().flat_map(|unit| unit.to_be_bytes()).collect()),
+        "UTF16LE" => Some(units.iter().flat_map(|unit| unit.to_le_bytes()).collect()),
+        _ => None,
+    }
 }
 
 pub(crate) fn take_native_text_box_info(object: jnivm::ObjectId) -> Option<NativeTextBoxInfo> {
@@ -1356,6 +1503,9 @@ fn input_connection_restart_input(
 
 impl NativeTextBoxInfo {
     fn from_args(args: &[JniValue]) -> Option<Self> {
+        if args.len() != 15 && args.len() != 19 {
+            return None;
+        }
         let floats = [
             float_arg(args, 0)?,
             float_arg(args, 1)?,
@@ -1379,7 +1529,27 @@ impl NativeTextBoxInfo {
             return_key_type: int_arg(args, 11)?,
             manual_focus_release: i32::from(bool_arg(args, 12)?),
             text_wrapped: i32::from(bool_arg(args, 13)?),
-            z14: i32::from(bool_arg(args, 14)?),
+            editable: i32::from(bool_arg(args, 14)?),
+            padding_left: if args.len() == 19 {
+                float_arg(args, 15)?
+            } else {
+                0.0
+            },
+            padding_top: if args.len() == 19 {
+                float_arg(args, 16)?
+            } else {
+                0.0
+            },
+            padding_right: if args.len() == 19 {
+                float_arg(args, 17)?
+            } else {
+                0.0
+            },
+            padding_bottom: if args.len() == 19 {
+                float_arg(args, 18)?
+            } else {
+                0.0
+            },
         })
     }
 }
@@ -1609,14 +1779,20 @@ fn invalid_bootstrap(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniV
     JniValue::Void
 }
 
-fn with_motion_event<R>(receiver: Option<jnivm::ObjectId>, f: impl FnOnce(&MotionEventData) -> R) -> Option<R> {
+fn with_motion_event<R>(
+    receiver: Option<jnivm::ObjectId>,
+    f: impl FnOnce(&MotionEventData) -> R,
+) -> Option<R> {
     let id = receiver?;
     let map = MOTION_EVENTS.get()?;
     let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.get(&id).map(f)
 }
 
-fn with_key_event<R>(receiver: Option<jnivm::ObjectId>, f: impl FnOnce(&KeyEventData) -> R) -> Option<R> {
+fn with_key_event<R>(
+    receiver: Option<jnivm::ObjectId>,
+    f: impl FnOnce(&KeyEventData) -> R,
+) -> Option<R> {
     let id = receiver?;
     let map = KEY_EVENTS.get()?;
     let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1636,12 +1812,12 @@ fn on_set_cookie_handler(
     };
     let url = native_helper_string(vm, args, 1);
     let host = cookie_host_of(&url);
-    if !host.is_empty() {
-        if let Ok(host) = CString::new(host) {
-            // SAFETY: host is a NUL-terminated host string; cookie values in
-            // args[0] are never read or forwarded.
-            unsafe { sink(host.as_ptr()) };
-        }
+    if !host.is_empty()
+        && let Ok(host) = CString::new(host)
+    {
+        // SAFETY: host is a NUL-terminated host string; cookie values in
+        // args[0] are never read or forwarded.
+        unsafe { sink(host.as_ptr()) };
     }
     JniValue::Void
 }
@@ -1658,7 +1834,11 @@ fn motion_one_float(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniVa
     JniValue::Float(1.0)
 }
 
-fn motion_get_device_id(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_device_id(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_motion_event(receiver, |event| event.device_id).unwrap_or(0))
 }
 
@@ -1670,11 +1850,19 @@ fn motion_get_action(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniVa
     JniValue::Int(with_motion_event(receiver, |event| event.action).unwrap_or(0))
 }
 
-fn motion_get_event_time(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_event_time(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Long(with_motion_event(receiver, |event| event.event_time).unwrap_or(0))
 }
 
-fn motion_get_down_time(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_down_time(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Long(with_motion_event(receiver, |event| event.down_time).unwrap_or(0))
 }
 
@@ -1682,28 +1870,52 @@ fn motion_get_flags(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniVal
     JniValue::Int(with_motion_event(receiver, |event| event.flags).unwrap_or(0))
 }
 
-fn motion_get_meta_state(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_meta_state(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_motion_event(receiver, |event| event.meta_state).unwrap_or(0))
 }
 
-fn motion_get_action_button(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_action_button(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_motion_event(receiver, |event| event.action_button).unwrap_or(0))
 }
 
-fn motion_get_button_state(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_button_state(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_motion_event(receiver, |event| event.button_state).unwrap_or(0))
 }
 
-fn motion_get_pointer_count(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_pointer_count(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_motion_event(receiver, |event| event.pointers.len() as i32).unwrap_or(0))
 }
 
-fn motion_get_pointer_id(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValue]) -> JniValue {
+fn motion_get_pointer_id(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
     let index = int_arg(args, 0).unwrap_or(0);
     JniValue::Int(with_motion_event(receiver, |event| event.pointer_at(index).id).unwrap_or(0))
 }
 
-fn motion_get_tool_type(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn motion_get_tool_type(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_motion_event(receiver, |event| event.tool_type).unwrap_or(0))
 }
 
@@ -1717,7 +1929,11 @@ fn motion_get_raw_y(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValu
     JniValue::Float(with_motion_event(receiver, |event| event.pointer_at(index).y).unwrap_or(0.0))
 }
 
-fn motion_get_axis_value(_vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValue]) -> JniValue {
+fn motion_get_axis_value(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
     let axis = int_arg(args, 0).unwrap_or(-1);
     let index = int_arg(args, 1).unwrap_or(0);
     let value = with_motion_event(receiver, |event| match axis {
@@ -1763,7 +1979,11 @@ fn key_get_modifiers(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniVa
     JniValue::Int(with_key_event(receiver, |event| event.modifiers).unwrap_or(0))
 }
 
-fn key_get_repeat_count(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn key_get_repeat_count(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_key_event(receiver, |event| event.repeat_count).unwrap_or(0))
 }
 
@@ -1775,7 +1995,11 @@ fn key_get_scan_code(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniVa
     JniValue::Int(with_key_event(receiver, |event| event.scan_code).unwrap_or(0))
 }
 
-fn key_get_unicode_char(_vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
+fn key_get_unicode_char(
+    _vm: &Vm,
+    receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
     JniValue::Int(with_key_event(receiver, |event| event.unicode_char).unwrap_or(0))
 }
 
@@ -1807,6 +2031,37 @@ fn reporter_files_dir(vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniV
         .filter(|path| !path.is_empty())
         .unwrap_or_else(default_files_dir);
     java_string(vm, &path, "SessionReporterJavaInterface")
+}
+
+fn available_bytes(path: &Path) -> Option<i64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    let bytes = stat.f_bavail.checked_mul(stat.f_frsize)?;
+    Some(bytes.min(i64::MAX as u64) as i64)
+}
+
+/// The APK's `LocalStorageManager.getAllocatableBytes()` returns
+/// `StatFs(Environment.getDataDirectory()).getAvailableBytes()`. Use the
+/// embedding client's configured app-data filesystem for that Android data
+/// partition query.
+fn local_storage_allocatable_bytes(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    let files_dir = roblox_android::system::files_dir();
+    let data_dir = files_dir.parent().unwrap_or(files_dir.as_path());
+    JniValue::Long(available_bytes(data_dir).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod local_storage_tests {
+    use super::available_bytes;
+    use std::path::Path;
+
+    #[test]
+    fn allocatable_bytes_uses_host_filesystem_available_space() {
+        assert!(available_bytes(Path::new("/tmp")).is_some_and(|bytes| bytes > 0));
+    }
 }
 
 fn default_files_dir() -> String {
@@ -2037,6 +2292,7 @@ fn experience_idle_timer_disabled(
     JniValue::Boolean(false)
 }
 
+#[allow(dead_code)]
 fn anonymous_user_id(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
     JniValue::Long(0)
 }
@@ -2045,11 +2301,7 @@ fn user_id_hook(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]
     JniValue::Long(identity_snapshot().user_id)
 }
 
-fn user_under13_hook(
-    _vm: &Vm,
-    _receiver: Option<jnivm::ObjectId>,
-    _args: &[JniValue],
-) -> JniValue {
+fn user_under13_hook(_vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
     JniValue::Boolean(identity_snapshot().is_under13)
 }
 
@@ -2069,11 +2321,7 @@ fn user_membership_hook(
     JniValue::Int(identity_snapshot().membership_type)
 }
 
-fn user_username_hook(
-    vm: &Vm,
-    _receiver: Option<jnivm::ObjectId>,
-    _args: &[JniValue],
-) -> JniValue {
+fn user_username_hook(vm: &Vm, _receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
     let name = identity_snapshot().username;
     java_string(vm, &name, "NativeUserJavaInterface")
 }
@@ -2084,7 +2332,11 @@ fn user_display_name_hook(
     _args: &[JniValue],
 ) -> JniValue {
     let state = identity_snapshot();
-    java_string(vm, state.effective_display_name(), "NativeUserJavaInterface")
+    java_string(
+        vm,
+        state.effective_display_name(),
+        "NativeUserJavaInterface",
+    )
 }
 
 fn anonymous_user_string(

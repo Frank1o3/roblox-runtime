@@ -282,16 +282,16 @@ fn action_constructor(vm: &Vm, _receiver: Option<ObjectId>, args: &[JniValue]) -
         return JniValue::Object(Some(action));
     };
     let _ = vm.set_field_value(field, Some(action), JniValue::Int(id));
-    if let Some(label) = args.get(1).cloned() {
-        if let Ok(field) = register_field(
+    if let Some(label) = args.get(1).cloned()
+        && let Ok(field) = register_field(
             vm,
             "android/view/accessibility/AccessibilityNodeInfo$AccessibilityAction",
             "label",
             "Ljava/lang/CharSequence;",
             false,
-        ) {
-            let _ = vm.set_field_value(field, Some(action), label);
-        }
+        )
+    {
+        let _ = vm.set_field_value(field, Some(action), label);
     }
     JniValue::Object(Some(action))
 }
@@ -513,10 +513,10 @@ fn manager_instance(vm: &Vm, _receiver: Option<ObjectId>, _args: &[JniValue]) ->
 }
 
 fn manager_enabled(_vm: &Vm, _receiver: Option<ObjectId>, _args: &[JniValue]) -> JniValue {
-    if let Some(value) = std::env::var_os("RBX_RUNTIME_ACCESSIBILITY") {
-        if let Some(value) = value.to_str() {
-            return JniValue::Boolean(!value.is_empty() && !value.starts_with('0'));
-        }
+    if let Some(value) = std::env::var_os("RBX_RUNTIME_ACCESSIBILITY")
+        && let Some(value) = value.to_str()
+    {
+        return JniValue::Boolean(!value.is_empty() && !value.starts_with('0'));
     }
     JniValue::Boolean(lock_state().bridge_connected)
 }
@@ -533,25 +533,24 @@ fn event_obtain(vm: &Vm, _receiver: Option<ObjectId>, args: &[JniValue]) -> JniV
     let Some(object) = new_object(vm, class_name) else {
         return JniValue::Object(None);
     };
-    for (name, value) in [("eventType", args.first().and_then(as_int).unwrap_or(0))] {
-        if let Ok(field) = register_field(vm, class_name, name, "I", false) {
-            let _ = vm.set_field_value(field, Some(object), JniValue::Int(value));
-        }
+    let value = args.first().and_then(as_int).unwrap_or(0);
+    if let Ok(field) = register_field(vm, class_name, "eventType", "I", false) {
+        let _ = vm.set_field_value(field, Some(object), JniValue::Int(value));
     }
     JniValue::Object(Some(object))
 }
 
 fn event_set_type(vm: &Vm, receiver: Option<ObjectId>, args: &[JniValue]) -> JniValue {
-    if let (Some(receiver), Some(value)) = (receiver, args.first().and_then(as_int)) {
-        if let Ok(field) = register_field(
+    if let (Some(receiver), Some(value)) = (receiver, args.first().and_then(as_int))
+        && let Ok(field) = register_field(
             vm,
             "android/view/accessibility/AccessibilityEvent",
             "eventType",
             "I",
             false,
-        ) {
-            let _ = vm.set_field_value(field, Some(receiver), JniValue::Int(value));
-        }
+        )
+    {
+        let _ = vm.set_field_value(field, Some(receiver), JniValue::Int(value));
     }
     JniValue::Void
 }
@@ -575,36 +574,34 @@ fn event_get_type(vm: &Vm, receiver: Option<ObjectId>, _args: &[JniValue]) -> Jn
 
 fn event_set_class(vm: &Vm, receiver: Option<ObjectId>, args: &[JniValue]) -> JniValue {
     let value = args.first().map(|v| read_string(vm, v)).unwrap_or_default();
-    if let Some(receiver) = receiver {
-        if let Ok(field) = register_field(
+    if let Some(receiver) = receiver
+        && let Ok(field) = register_field(
             vm,
             "android/view/accessibility/AccessibilityEvent",
             "className",
             "Ljava/lang/String;",
             false,
-        ) {
-            if let Some(string) = new_string(vm, &value) {
-                let _ = vm.set_field_value(field, Some(receiver), JniValue::Object(Some(string)));
-            }
-        }
+        )
+        && let Some(string) = new_string(vm, &value)
+    {
+        let _ = vm.set_field_value(field, Some(receiver), JniValue::Object(Some(string)));
     }
     JniValue::Void
 }
 
 fn event_set_text(vm: &Vm, receiver: Option<ObjectId>, args: &[JniValue]) -> JniValue {
     let value = args.first().map(|v| read_string(vm, v)).unwrap_or_default();
-    if let Some(receiver) = receiver {
-        if let Ok(field) = register_field(
+    if let Some(receiver) = receiver
+        && let Ok(field) = register_field(
             vm,
             "android/view/accessibility/AccessibilityEvent",
             "text",
             "Ljava/lang/String;",
             false,
-        ) {
-            if let Some(string) = new_string(vm, &value) {
-                let _ = vm.set_field_value(field, Some(receiver), JniValue::Object(Some(string)));
-            }
-        }
+        )
+        && let Some(string) = new_string(vm, &value)
+    {
+        let _ = vm.set_field_value(field, Some(receiver), JniValue::Object(Some(string)));
     }
     JniValue::Void
 }

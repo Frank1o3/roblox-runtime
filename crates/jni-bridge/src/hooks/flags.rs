@@ -1,6 +1,7 @@
 // The small flag-result/map surface used by Roblox during startup. These
-// handlers mirror NativeFlagsInitResult and JavaMap in crates/native-sys/native/init_params.cpp
-// while keeping every object inside the selected Rust VM.
+// handlers replace NativeFlagsInitResult and JavaMap from the former
+// crates/native-sys/native/init_params.cpp while keeping every object inside
+// the Rust VM.
 
 #[derive(Default)]
 struct RustFlagResult {

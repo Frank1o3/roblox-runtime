@@ -27,15 +27,16 @@ current checkout, so there are no such instructions to update yet.
 - Engine ELF inspection and loading use the Rust implementation in
   `crates/linker`. The C++ bionic linker, its shim, patch, binding crate, and
   submodule have been removed.
-- The primary JavaVM and `JNI_OnLoad` path use the pure-Rust `jnivm` crate, but
-  the native compatibility layer still creates a companion VM for many Android
-  hooks and GameActivity drivers. The runtime is not yet single-VM end to end.
-- Native build support remains for those compatibility libraries, so Clang,
-  CMake, and the libjnivm submodule are still needed by the current runtime
-  build.
+- The JavaVM, `JNI_OnLoad` path, Roblox Android hooks, and GameActivity drivers
+  all run on the single pure-Rust `jnivm` VM. The former companion libjnivm VM
+  and its cross-VM reference fallbacks have been removed.
+- Native build support remains for the runtime's C++ ABI, logging, and audio
+  libraries plus narrow JNI host-ABI helpers (`va_list` decoding, typed
+  exception boundaries, and legacy stdio), so Clang and CMake are still needed.
+  The runtime checkout no longer requires a `third_party/libjnivm` submodule.
 - OpenSL symbol registration and seven IID data exports are now Rust-owned in
-  `roblox-abi`; `slCreateEngine`, object vtables, audio backends, and Java audio
-  hooks remain native.
+  `roblox-abi`; the Java audio hooks are Rust-owned in `roblox-jni-bridge`, while
+  `slCreateEngine`, object vtables, and native host audio backends remain C++.
 - The bionic `getaddrinfo` and `freeaddrinfo` compatibility exports are now
   Rust-owned and tested in `roblox-abi`; `crates/native-sys/native/netdb_compat.cpp` has been
   removed from the CMake target.
@@ -55,15 +56,12 @@ the linker removal. The engine import types are now re-exported from
 The `roblox_runtime::jni` path remains stable and is backed by the
 `roblox-jni-bridge` crate. JNI hook modules such as accessibility and
 GameActivity live in that bridge; the pure Rust `jnivm` crate owns VM state and
-thread attachment. C++ compatibility bindings remain temporarily while hooks
-are ported.
+thread attachment. Native C++ bindings in the JNI bridge are limited to narrow
+host-ABI helpers; JNI behavior and object lifetimes are Rust-owned.
 
 ## Follow-up
 
-1. Port the remaining Android class and GameActivity hooks into Rust and
-   register them with `jnivm`.
-2. Remove the native JNI shim and libjnivm C++ dependency once those hooks no
-   longer need the companion VM.
-3. Remove the remaining native build support and update packaging requirements
-   after the other native compatibility code has Rust replacements.
-4. Complete the manual runtime checks listed in `porting-plan.md`.
+1. Complete the manual runtime checks listed in `porting-plan.md`, including
+   live input, text/IME, and lifecycle parity. Live parity remains unverified.
+2. Remove the remaining native compatibility libraries and update packaging
+   requirements after their Rust replacements have build and runtime evidence.

@@ -54,52 +54,6 @@ impl From<&roblox_android::battery::Reading> for BatteryStatusFields {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use roblox_android::battery::{Battery, Reading};
-
-    #[test]
-    fn reading_maps_only_observed_fields_and_converts_temperature() {
-        let reading = Reading {
-            battery: Some(Battery {
-                present: true,
-                percentage: Some(61),
-                status: roblox_android::battery::status::CHARGING,
-                health: None,
-                voltage_mv: Some(4100),
-                current_now_ua: None,
-                current_avg_ua: Some(200),
-                charge_counter_uah: None,
-                power_now_uw: Some(820),
-                technology: Some("Li-ion".into()),
-                temperature_tenths_c: Some(237),
-            }),
-            plugged: Some(roblox_android::battery::plugged::USB),
-        };
-        let fields = BatteryStatusFields::from(&reading);
-        assert_eq!(fields.present, Some(true));
-        assert_eq!(fields.percentage, Some(61));
-        assert_eq!(fields.temperature_c, Some(23.7));
-        assert_eq!(fields.plugged, Some(roblox_android::battery::plugged::USB));
-        assert_eq!(fields.current_now_ua, None);
-        assert_eq!(fields.charge_counter_uah, None);
-    }
-
-    #[test]
-    fn no_battery_keeps_the_independent_plugged_reading() {
-        let reading = Reading {
-            battery: None,
-            plugged: Some(roblox_android::battery::plugged::AC),
-        };
-        assert_eq!(
-            BatteryStatusFields::from(&reading).plugged,
-            Some(roblox_android::battery::plugged::AC)
-        );
-        assert_eq!(state_changed_args(&reading), None);
-    }
-}
-
 /// The two-int callback has no representation for a missing battery, so it is
 /// skipped when no present battery can provide a status.
 pub fn state_changed_args(reading: &roblox_android::battery::Reading) -> Option<(i32, i32)> {
@@ -419,4 +373,50 @@ fn set_object_field(
         .map_err(|e| e.to_string())?;
     vm.set_field_value(field, Some(receiver), JniValue::Object(Some(value)))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roblox_android::battery::{Battery, Reading};
+
+    #[test]
+    fn reading_maps_only_observed_fields_and_converts_temperature() {
+        let reading = Reading {
+            battery: Some(Battery {
+                present: true,
+                percentage: Some(61),
+                status: roblox_android::battery::status::CHARGING,
+                health: None,
+                voltage_mv: Some(4100),
+                current_now_ua: None,
+                current_avg_ua: Some(200),
+                charge_counter_uah: None,
+                power_now_uw: Some(820),
+                technology: Some("Li-ion".into()),
+                temperature_tenths_c: Some(237),
+            }),
+            plugged: Some(roblox_android::battery::plugged::USB),
+        };
+        let fields = BatteryStatusFields::from(&reading);
+        assert_eq!(fields.present, Some(true));
+        assert_eq!(fields.percentage, Some(61));
+        assert_eq!(fields.temperature_c, Some(23.7));
+        assert_eq!(fields.plugged, Some(roblox_android::battery::plugged::USB));
+        assert_eq!(fields.current_now_ua, None);
+        assert_eq!(fields.charge_counter_uah, None);
+    }
+
+    #[test]
+    fn no_battery_keeps_the_independent_plugged_reading() {
+        let reading = Reading {
+            battery: None,
+            plugged: Some(roblox_android::battery::plugged::AC),
+        };
+        assert_eq!(
+            BatteryStatusFields::from(&reading).plugged,
+            Some(roblox_android::battery::plugged::AC)
+        );
+        assert_eq!(state_changed_args(&reading), None);
+    }
 }

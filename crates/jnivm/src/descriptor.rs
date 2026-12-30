@@ -1,6 +1,4 @@
-//! Building blocks for a Rust implementation of the JNI VM surface used by
-//! the Roblox runtime. This crate is intentionally independent from the current
-//! C++ VM until its JNI behavior reaches runtime parity.
+//! Building blocks for the Rust JNI VM surface used by the Roblox runtime.
 
 /// A type from a JVM method or field descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]

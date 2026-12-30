@@ -8,7 +8,6 @@ use roblox_audio::backend::output::{OutputRequest, OutputStream};
 use roblox_audio::backend::owned_pcm_queue::OwnedPcmQueue;
 use roblox_audio::backend::{DeviceInfo, enumerate_devices, make_output_stream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -540,7 +539,10 @@ fn audio_record_read(vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValu
     // SAFETY: the VM's DirectByteBuffer stores the caller-provided address and
     // capacity; count is bounded by both the request and that capacity.
     let dst = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, count * 2) };
-    for (sample, bytes) in pcm[..count].iter().zip(dst.chunks_exact_mut(2)) {
+    for (sample, bytes) in pcm[..count]
+        .iter()
+        .zip(dst.as_chunks_mut::<2>().0.iter_mut())
+    {
         let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         bytes.copy_from_slice(&value.to_le_bytes());
     }
@@ -569,6 +571,7 @@ fn install_webrtc_manager_methods(vm: &Vm) -> Result<(), String> {
     for (name, descriptor, handler) in [
         ("init", "()Z", webrtc_manager_init as jnivm::MethodHandler),
         ("dispose", "()V", webrtc_manager_dispose),
+        ("setMicrophoneMute", "(Z)V", webrtc_record_mute),
         (
             "getNativeOutputSampleRate",
             "()I",
@@ -659,7 +662,15 @@ fn webrtc_manager_init(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&audio_key(vm, receiver))
-        .map_or(0, |manager| manager.native_handle);
+        .map(|manager| manager.native_handle);
+    let Some(native_handle) = native_handle else {
+        eprintln!("[audio] WebRtcAudioManager init skipped: receiver has no native manager state");
+        return JniValue::Boolean(false);
+    };
+    if native_handle == 0 {
+        eprintln!("[audio] WebRtcAudioManager init skipped: native manager handle is null");
+        return JniValue::Boolean(false);
+    }
     let Some(env) = jnivm::current_env() else {
         return JniValue::Boolean(false);
     };
@@ -683,6 +694,8 @@ fn webrtc_manager_init(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue
     // SAFETY: the address came from this VM's RegisterNatives table and the
     // ABI and field order match the dex-verified native descriptor.
     let cache: Cache = unsafe { std::mem::transmute(native) };
+    // SAFETY: `cache` matches the Registered native's exact descriptor and all
+    // arguments are valid VM references/values for this synchronous call.
     unsafe {
         cache(
             env,
@@ -773,17 +786,15 @@ impl WebRtcAudioRecord {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if joined {
-            if let Some(receiver) = self
+        if joined
+            && let Some(receiver) = self
                 .global_receiver
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take()
-            {
-                if let Some(vm) = jnivm::process_vm() {
-                    let _ = vm.delete_global_ref(receiver);
-                }
-            }
+            && let Some(vm) = jnivm::process_vm()
+        {
+            let _ = vm.delete_global_ref(receiver);
         }
     }
 }
@@ -927,6 +938,8 @@ fn webrtc_record_init(vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniVal
     );
     // SAFETY: resolved from the VM's RegisterNatives table using its exact dex descriptor.
     let cache: Cache = unsafe { std::mem::transmute(native) };
+    // SAFETY: `cache` matches the registered native's exact descriptor and all
+    // handles are valid VM references for this synchronous call.
     unsafe {
         cache(
             env,
@@ -1016,7 +1029,7 @@ fn webrtc_record_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue
                     let count = read.min(buffer.len() / 2);
                     for (sample, bytes) in samples[..count]
                         .iter()
-                        .zip(buffer[..count * 2].chunks_exact_mut(2))
+                        .zip(buffer[..count * 2].as_chunks_mut::<2>().0.iter_mut())
                     {
                         let value = if muted {
                             0
@@ -1038,6 +1051,8 @@ fn webrtc_record_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue
                 );
                 // SAFETY: this engine callback came from RegisterNatives; thread is attached to the Rust VM.
                 let data: Data = unsafe { std::mem::transmute(data_native) };
+                // SAFETY: `data` matches the registered (JNIEnv*, jobject, jint,
+                // jlong) callback, and the thread/env references are live.
                 unsafe {
                     data(
                         env,
@@ -1135,17 +1150,15 @@ impl WebRtcAudioTrack {
             output.close();
         }
         self.queue.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if joined {
-            if let Some(receiver) = self
+        if joined
+            && let Some(receiver) = self
                 .global_receiver
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take()
-            {
-                if let Some(vm) = jnivm::process_vm() {
-                    let _ = vm.delete_global_ref(receiver);
-                }
-            }
+            && let Some(vm) = jnivm::process_vm()
+        {
+            let _ = vm.delete_global_ref(receiver);
         }
     }
 }
@@ -1296,6 +1309,8 @@ fn webrtc_track_init(vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValu
     );
     // SAFETY: resolved from the VM's RegisterNatives table using its exact dex descriptor.
     let cache: Cache = unsafe { std::mem::transmute(native) };
+    // SAFETY: `cache` matches the registered native's exact descriptor and all
+    // handles are valid VM references for this synchronous call.
     unsafe {
         cache(
             env,
@@ -1323,7 +1338,7 @@ fn render_webrtc_pcm(
     let copied = queue.try_copy(bytes);
     for (sample, pair) in dst
         .iter_mut()
-        .zip(bytes[..copied - copied % 2].chunks_exact(2))
+        .zip(bytes[..copied - copied % 2].as_chunks::<2>().0.iter())
     {
         *sample = f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0 * volume;
     }
@@ -1417,6 +1432,8 @@ fn webrtc_track_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue]
                 unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, i32, i64);
             // SAFETY: function address was registered by the engine and the worker has attached.
             let pull: Pull = unsafe { std::mem::transmute(pull_native) };
+            // SAFETY: `pull` matches the registered (JNIEnv*, jobject, jint,
+            // jlong) callback, and the thread/env references are live.
             unsafe {
                 pull(
                     env,

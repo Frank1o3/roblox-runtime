@@ -5,7 +5,7 @@
 //! roblox-runtime answers the Android platform for an engine that assumes Android is
 //! there. When it does not have an answer, the gap shows up in four unrelated
 //! places and three different formats: a generated libc stub returning zero, a
-//! JNI class or method libjnivm has never heard of, an AGDK native the engine
+//! JNI class or method the VM has never heard of, an AGDK native the engine
 //! called before it was registered, and a framework method here that returns a
 //! placeholder because nobody has written the real thing yet.
 //!
@@ -48,8 +48,8 @@ use std::sync::Mutex;
 /// call, and pretending otherwise would put a guess in the report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
-    /// A JNI class, method or field libjnivm was asked for and does not have.
-    /// Captured from libjnivm's own `Constructed Unresolved symbol` line.
+    /// A JNI class, method or field the VM was asked for and does not have.
+    /// Recorded by the Rust JNI VM with the `Constructed Unresolved symbol` marker.
     Jni,
     /// A generated libc stub, from `build.rs`'s table. Returns zero.
     LibcStub,
@@ -65,7 +65,7 @@ pub enum Kind {
 impl Kind {
     fn heading(self) -> &'static str {
         match self {
-            Kind::Jni => "JNI classes, methods and fields libjnivm does not have",
+            Kind::Jni => "JNI classes, methods and fields the VM does not have",
             Kind::LibcStub => "libc stubs called (they return zero)",
             Kind::NativeNotRegistered => "AGDK natives called while unregistered",
             Kind::Placeholder => "framework calls answered with a made-up value",
@@ -113,7 +113,7 @@ pub fn placeholder(what: &str, returned: &str) {
     record(Kind::Placeholder, format!("{what} -> {returned}"));
 }
 
-/// The C entry point, for `crates/native-sys/native/`.
+/// The C entry point resolved by the Rust JNI VM's unresolved-symbol recorder.
 ///
 /// # Safety
 /// `detail` must be a NUL-terminated C string valid for the duration of the
@@ -154,17 +154,16 @@ fn report_path() -> PathBuf {
     std::env::var_os("RBX_RUNTIME_UNIMPLEMENTED_LOG")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::Path::new("files/appData/logs/runtime-unimplemented.log")
-                .exists()
-                .then(|| PathBuf::from("files/appData/logs/runtime-unimplemented.log"))
-                .unwrap_or_else(|| {
-                    let dir = PathBuf::from("files/appData/logs");
-                    if std::fs::create_dir_all(&dir).is_ok() {
-                        dir.join("runtime-unimplemented.log")
-                    } else {
-                        base.join("runtime-unimplemented.log")
-                    }
-                })
+            if std::path::Path::new("files/appData/logs/runtime-unimplemented.log").exists() {
+                PathBuf::from("files/appData/logs/runtime-unimplemented.log")
+            } else {
+                let dir = PathBuf::from("files/appData/logs");
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    dir.join("runtime-unimplemented.log")
+                } else {
+                    base.join("runtime-unimplemented.log")
+                }
+            }
         })
 }
 
@@ -196,17 +195,13 @@ fn render_from(seen: &BTreeMap<(Kind, String), u64>) -> String {
          all. This is a work queue, not a diagnosis: a gap here is not evidence that it\n\
          is the gap that broke anything. Only what was reached this run is listed.\n\n",
     );
-    // The caveat that has to be on the report rather than only in this file's
-    // documentation. Without it a run that lists no JNI gaps reads as "the JNI
-    // surface is complete", which is exactly the false negative this report
-    // produced the first time it was run: libjnivm's `Constructed Unresolved
-    // symbol` sits inside `#ifdef JNI_TRACE`, so with the trace off there is
-    // nothing to capture and the section is empty for the wrong reason.
+    // An empty JNI section means no reached lookup had to be invented; it does
+    // not prove the whole APK surface is implemented, because unreached methods
+    // are never requested.
     if !seen.keys().any(|(k, _)| *k == Kind::Jni) {
         out.push_str(
-            "No JNI gaps are listed, and that is NOT evidence there were none: libjnivm only\n\
-             emits `Constructed Unresolved symbol` when built with the JNI trace on. Rebuild\n\
-             with -DRBX_RUNTIME_JNI_TRACE=ON to populate that section. It is very slow.\n\n",
+            "No JNI gaps are listed, which means no reached JNI lookup had to be invented\n\
+             this run. It does not mean every class or method in the APK is implemented.\n\n",
         );
     }
 
@@ -307,21 +302,17 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_jni_section_says_the_trace_was_off_rather_than_implying_none() {
-        // The false negative this report produced on its first real run: it
-        // listed no JNI gaps on a full signed-in session, which reads as "the
-        // JNI surface is complete" and was really "the marker is behind
-        // `#ifdef JNI_TRACE` and the trace was off".
+    fn an_empty_jni_section_only_means_no_reached_lookup_was_invented() {
         let text = render_from(&map(&[(Kind::LibcStub, "anything", 1)]));
-        assert!(text.contains("NOT evidence there were none"), "{text}");
-        assert!(text.contains("RBX_RUNTIME_JNI_TRACE"), "{text}");
+        assert!(text.contains("No JNI gaps are listed"), "{text}");
+        assert!(
+            text.contains("does not mean every class or method in the APK is implemented"),
+            "{text}"
+        );
 
         // And it does not say it when the section has something in it.
         let with_jni = render_from(&map(&[(Kind::Jni, "Class=`X`, Method=`y`", 1)]));
-        assert!(
-            !with_jni.contains("NOT evidence there were none"),
-            "{with_jni}"
-        );
+        assert!(!with_jni.contains("No JNI gaps are listed"), "{with_jni}");
     }
 
     #[test]
@@ -329,12 +320,12 @@ mod tests {
         // Exercises the global deliberately -- it is the only way to reach the
         // C entry point -- and asserts only on its own detail string, so it
         // cannot be disturbed by, or disturb, anything else in the register.
-        let name = std::ffi::CString::new("from_cpp_marker").unwrap();
+        let name = std::ffi::CString::new("from_unresolved_marker").unwrap();
         // SAFETY: a live, NUL-terminated string for the duration of the call.
         unsafe { roblox_unimplemented_record(0, name.as_ptr()) };
         let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
-            seen.get(&(Kind::Jni, "from_cpp_marker".to_string())),
+            seen.get(&(Kind::Jni, "from_unresolved_marker".to_string())),
             Some(&1)
         );
     }

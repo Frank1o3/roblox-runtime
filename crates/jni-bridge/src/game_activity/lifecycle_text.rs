@@ -165,103 +165,34 @@ pub fn textbox_property_generation() -> u32 {
 /// The spec for the editor that has to be drawn over the focused text box,
 /// as the engine handed it to `showKeyboard`.
 ///
-/// Layout must match `RobloxRuntimeTextBoxInfo` in `crates/native-sys/native/android_classes.cpp`
-/// field-for-field — this is a `#[repr(C)]` mirror, not a coincidence.
-///
-/// The fourteen values are `NativeTextBoxInfo`'s constructor arguments,
-/// `(FFFFFZIIIIIIZZ)`. Slots that have been identified by watching real
-/// boxes on the Login screen carry a name; the rest keep their slot number,
-/// because the APK's declarations give the class's field list sorted by
-/// name and never say which order the constructor takes them in. The long
-/// comment on `RobloxRuntimeTextBoxInfo` in `crates/native-sys/native/android_classes.cpp` has the
-/// captured numbers and the argument from each of them; read it before
-/// renaming anything here.
-///
-/// Do not assume a numbered slot means what the field list's reading order
-/// would suggest. That guess put `textColor` at slot 7 and it is at slot 8.
-///
-/// **`x_alignment`/`y_alignment` (slots 6/7) are confirmed, not
-/// `INFERRED`, as of 2026-08-30** -- corroborated rather than guessed, by
-/// mocktail's `NativeTextBoxInfo` constructor
-/// (`~/Projects/mocktail/src/jnivm/jnivm.cc:4016-4024`, Apache-2.0), which
-/// declares the same six ints in the order `xAlignment, yAlignment,
-/// textColor, font, textInputType, returnKeyType`. That order is a fact
-/// about Roblox's platform API and is taken as one; the values this
-/// struct actually carries were captured from roblox-runtime's own boxes and are
-/// not mocktail's. See the long comment on `RobloxRuntimeTextBoxInfo` in
-/// `crates/native-sys/native/android_classes.cpp` for the rest of the reasoning, and for
-/// what these names are evidence of: two positional readings of the same
-/// constructor agreeing, not a reflection of the real Java class.
-///
-/// Every slot but the fifteenth carries a name as of 2026-09-04.
+/// Z-WORD's DEX decompilation confirms the current 19-argument constructor's
+/// field assignments. The older 15-argument overload is also supported and
+/// supplies zero padding values.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RawTextBoxInfo {
-    /// Left edge in surface pixels. Observed 470 for two boxes on a
-    /// 1280-wide surface, one of them 340 wide, and 470 = (1280-340)/2.
+    /// Box geometry in surface pixels.
     pub x: f32,
-    /// Top edge in surface pixels; the coordinate that differed between two
-    /// vertically stacked login fields.
     pub y: f32,
     pub width: f32,
-    /// `INFERRED`. Observed 22 against a `font_size` of 16, and a 22px line
-    /// box holding 16pt text is a text field where the reverse is not
-    /// anything. Slots 3 and 4 are the two floats no observation has yet
-    /// told apart.
     pub height: f32,
-    /// `INFERRED`; see [`RawTextBoxInfo::height`].
     pub font_size: f32,
-    /// Roblox's `TextBox.MultiLine`. Slot 5, settled 2026-09-04 by
-    /// mocktail's constructor placing `textWrapped` at slot 13 -- which
-    /// leaves 5 as the only candidate this project's own captures could
-    /// not rule out. See `RobloxRuntimeTextBoxInfo` for both halves.
     pub multiline: i32,
-    /// Roblox's `Enum.TextXAlignment`: `Left` = 0, `Right` = 1,
-    /// `Center` = 2. Confirmed as slot 6 by mocktail's constructor field
-    /// order; see this struct's own doc comment.
-    ///
-    /// **The ordinal-to-name mapping was wrong here until 2026-09-26.**
-    /// This comment used to read `Left = 0, Center = 1, Right = 2` --
-    /// alphabetical order, not Roblox's -- and nothing in this project had
-    /// ever caught it: every real box captured so far reports `0`
-    /// (`create.roblox.com/docs/reference/engine/enums/TextXAlignment`
-    /// and `robloxapi.github.io/ref/enum/TextXAlignment.html`, checked
-    /// against each other, both give `Left=0, Right=1, Center=2` -- the
-    /// enum was reindexed at some point in Roblox's history, swapping
-    /// `Right` and `Center`, and this struct's comment had the pre-reindex
-    /// order). Fixed alongside `gtk_xalign` in
-    /// `crates/roblox-runtime-shell/src/host_window.rs`, which is where the wrong
-    /// ordinal actually reached a pixel: it drew `Right`-styled boxes
-    /// centred and `Center`-styled boxes flush right.
+    /// `NativeTextBoxInfo.xAlignment` and `yAlignment` values.
     pub x_alignment: i32,
-    /// Roblox's `Enum.TextYAlignment`: `Top` = 0, `Center` = 1,
-    /// `Bottom` = 2. Confirmed as slot 7 alongside `x_alignment`.
     pub y_alignment: i32,
-    /// Packed ARGB. Observed `0xffd5d5dd` on both login boxes, which is
-    /// what identified this slot: nothing else in the class is a colour.
     pub text_color: i32,
-    /// Roblox's font id for this box. Slot 9, which is what
-    /// `editor_font::font_slot` already defaulted to.
     pub font: i32,
-    /// Roblox's own input-type enum, not Android's `InputType`: the two
-    /// login boxes reported 5 and 7, which are far too small for Android's
-    /// packed class-plus-variation words. Slot 10.
     pub text_input_type: i32,
-    /// Which action key the box asks for -- the two login boxes differed
-    /// here, Next against Done. Slot 11.
     pub return_key_type: i32,
-    /// Observed 1 on two single-line login fields, so this is *not*
-    /// `multiline` — that is slot 5 or slot 13. Settling which wants a box
-    /// that genuinely differs, such as an in-experience chat entry.
-    /// Slot 12. Both login boxes reported 1.
     pub manual_focus_release: i32,
-    /// Slot 13, which is what settles [`RawTextBoxInfo::multiline`].
     pub text_wrapped: i32,
-    /// The fifteenth constructor slot. The dex signature is
-    /// `(FFFFFZIIIIIIZZZ)` -- three trailing booleans, not two -- and
-    /// omitting this one made the whole hook fail to match. Unnamed
-    /// because nothing has established what it means, only that it exists.
-    pub z14: i32,
+    pub editable: i32,
+    /// Interior spacing supplied by `NativeTextBoxInfo`.
+    pub padding_left: f32,
+    pub padding_top: f32,
+    pub padding_right: f32,
+    pub padding_bottom: f32,
 }
 
 /// The focused box's spec, or `None` when nothing is focused or the engine
@@ -377,7 +308,11 @@ pub unsafe fn textbox_info_now(native: *mut c_void) -> Result<Option<RawTextBoxI
             return_key_type: info.return_key_type,
             manual_focus_release: info.manual_focus_release,
             text_wrapped: info.text_wrapped,
-            z14: info.z14,
+            editable: info.editable,
+            padding_left: info.padding_left,
+            padding_top: info.padding_top,
+            padding_right: info.padding_right,
+            padding_bottom: info.padding_bottom,
         }))
     })();
 
@@ -405,7 +340,11 @@ pub fn focused_textbox_info() -> Option<RawTextBoxInfo> {
         return_key_type: info.return_key_type,
         manual_focus_release: info.manual_focus_release,
         text_wrapped: info.text_wrapped,
-        z14: info.z14,
+        editable: info.editable,
+        padding_left: info.padding_left,
+        padding_top: info.padding_top,
+        padding_right: info.padding_right,
+        padding_bottom: info.padding_bottom,
     })
 }
 
@@ -417,8 +356,8 @@ pub fn focused_textbox_info() -> Option<RawTextBoxInfo> {
 /// so an exported-symbol table says nothing about whether the engine drives
 /// a class -- and `docs/HANDOVER.md` concluded for weeks that voice chat's
 /// downlink "cannot be written" from exactly that absence. roblox-runtime has
-/// depended on the distinction since `terminateNativeCode` (see
-/// `crates/native-sys/native/game_activity.cpp`) without being able to see it.
+/// depended on the distinction since `terminateNativeCode` without being able
+/// to see it.
 ///
 /// The pointer is reported beside the name because "registered" and
 /// "registered to something real" are different claims.

@@ -11,6 +11,7 @@ roblox-android.workspace = true
 roblox-audio.workspace = true
 jnivm.workspace = true
 roblox-native-sys.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 
 [lints.rust]
 unsafe_code = "allow"

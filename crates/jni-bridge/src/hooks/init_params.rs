@@ -91,6 +91,16 @@ field_getter!(init_get_is_potato, "com/roblox/engine/jni/autovalue/InitParams", 
 field_getter!(init_get_is_tablet, "com/roblox/engine/jni/autovalue/InitParams", "isTablet", "Z");
 field_getter!(init_get_is_vr_device, "com/roblox/engine/jni/autovalue/InitParams", "isVrDevice", "Z");
 
+fn init_get_pioneer_place_id(
+    _vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    _args: &[JniValue],
+) -> JniValue {
+    // The desktop launcher has no Android Pioneer attribution flow. Android's
+    // optional place ID is represented by zero when no Pioneer launch exists.
+    JniValue::Long(0)
+}
+
 field_getter!(start_get_starter_place, "com/roblox/engine/jni/autovalue/StartAppParams", "appStarterPlace", "Ljava/lang/String;");
 field_getter!(start_get_starter_script, "com/roblox/engine/jni/autovalue/StartAppParams", "appStarterScript", "Ljava/lang/String;");
 field_getter!(start_get_selected_theme, "com/roblox/engine/jni/autovalue/StartAppParams", "selectedTheme", "Ljava/lang/String;");
@@ -129,19 +139,13 @@ fn install_init_params_classes(vm: &Vm) -> Result<(), String> {
         "()Ljava/util/ArrayList;",
         empty_list_ctor,
     )?;
-    for class_name in ["java/util/ArrayList", "java/util/List"] {
-        let class = vm
-            .register_class(class_name)
-            .map_err(|error| error.to_string())?;
+    let list = vm
+        .register_class("java/util/List")
+        .map_err(|error| error.to_string())?;
+    for class in [array_list, list] {
         install_instance_builtin(vm, class, "size", "()I", empty_list_size)?;
         install_instance_builtin(vm, class, "isEmpty", "()Z", empty_list_empty)?;
-        install_instance_builtin(
-            vm,
-            class,
-            "get",
-            "(I)Ljava/lang/Object;",
-            empty_list_get,
-        )?;
+        install_instance_builtin(vm, class, "get", "(I)Ljava/lang/Object;", empty_list_get)?;
     }
 
     let device_params = vm
@@ -208,6 +212,13 @@ fn install_init_params_classes(vm: &Vm) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         install_instance_builtin(vm, init_params, name, &format!("(){descriptor}"), getter)?;
     }
+    install_instance_builtin(
+        vm,
+        init_params,
+        "pioneerPlaceId",
+        "()J",
+        init_get_pioneer_place_id,
+    )?;
 
     let start_params = vm
         .register_class("com/roblox/engine/jni/autovalue/StartAppParams")

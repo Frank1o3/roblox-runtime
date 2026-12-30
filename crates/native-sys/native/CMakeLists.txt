@@ -112,7 +112,7 @@ endif()
 #
 add_library(roblox_liblog STATIC
   liblog.cpp system_paths.cpp opensles.cpp pipewire_backend.cpp
-  pulse_backend.cpp alsa_backend.cpp oss_backend.cpp thread_trace.cpp)
+  pulse_backend.cpp alsa_backend.cpp oss_backend.cpp)
 # Compiled unconditionally, like every other file here: without the headers it
 # is its own honest "unavailable" arm, so the selector gets a truthful answer
 # rather than a link error. Only the define is conditional.
@@ -190,65 +190,12 @@ endif()
 
 install(TARGETS roblox_liblog ARCHIVE DESTINATION lib)
 
-# JNI virtual machine. Roblox's native code calls into Java through 518 statically
-# registered natives and expects a JavaVM to call back into; libjnivm supplies both
-# sides without a JVM. Debug mode is what makes VM::GenerateClassDump available —
-# it records the Java classes and methods Roblox actually reaches for, which is the
-# only reliable way to turn the framework-API inventory into a work queue.
-set(JNIVM_ENABLE_DEBUG ON CACHE BOOL "" FORCE)
-
-# JNIVM_ENABLE_TRACE printfs *every* JNI call libjnivm handles. That is
-# genuinely how most of the framework surface was discovered — `String.getBytes`
-# being unresolved on the text-entry path was found in exactly this output, and
-# nothing else would have shown it.
-#
-# It is also ruinous to leave on. The engine polls `MotionEvent.getRawX`,
-# `getRawY` and `getAxisValue` per pointer per frame, so this writes several
-# thousand unbuffered lines a second, forever, on the hot path. It was on
-# unconditionally and it made the whole machine lag, not just roblox-runtime.
-#
-# So: off by default, and one flag to get it back when diagnosing.
-#
-#     cmake -DRBX_RUNTIME_JNI_TRACE=ON ...
-#
-# `--dump-classes` remains available without it (that is JNIVM_ENABLE_DEBUG,
-# above, which costs nothing per call) and answers "what did Roblox reach for"
-# for most purposes. Reach for the trace when the question is "and what happened
-# when it did".
-option(RBX_RUNTIME_JNI_TRACE "Log every JNI call libjnivm handles (very slow)" OFF)
-set(JNIVM_ENABLE_TRACE ${RBX_RUNTIME_JNI_TRACE} CACHE BOOL "" FORCE)
-set(JNIVM_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
-set(JNIVM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-
-# libjnivm's own seam, taken rather than patched. Its CMakeLists says
-#
-#     if(TARGET logger)
-#         target_compile_definitions(jnivm PRIVATE HAVE_LOGGER)
-#         target_link_libraries(jnivm PRIVATE logger)
-#     endif()
-#
-# so defining a target with that name before the `add_subdirectory` below is the
-# entire integration. Nothing in `third_party/` changes, which matters because
-# the JNI surface is the part of this tree most likely to want a newer libjnivm
-# and a vendored dependency carrying local edits is one nobody updates.
-#
-# What it captures is `Constructed Unresolved symbol` — the only notice roblox-runtime
-# gets that the engine asked for a Java class, method or field nobody has
-# written. See `jnivm_logger/log.cpp`.
-add_library(logger STATIC jnivm_logger/log.cpp)
-target_include_directories(logger PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/jnivm_logger)
-set_target_properties(logger PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/libjnivm
-                 ${CMAKE_CURRENT_BINARY_DIR}/libjnivm EXCLUDE_FROM_ALL)
-
-# audio_classes.cpp needs no PipeWire headers and so is compiled
-# unconditionally: pipewire_backend.h deliberately carries no PipeWire types
-# (see its own header comment), so the Java audio surface builds identically
-# either way and reports an honestly empty device list on a tree that has no
-# backend behind it.
-add_library(roblox_jni_shim STATIC jni_shim.cpp jni_call_boundary.cpp android_classes.cpp init_params.cpp legacy_stdio.cpp platform_classes.cpp unanswered_classes.cpp)
-target_link_libraries(roblox_jni_shim PUBLIC jnivm)
+# The JNI VM and all Android/GameActivity compatibility hooks are Rust-owned
+# (crates/jnivm and crates/jni-bridge). Only narrow host-ABI helpers remain in
+# C++: va_list decoding for Call*MethodV, C++ exception boundaries around direct
+# native calls, and the legacy stdio bridge.
+add_library(roblox_jni_shim STATIC
+  jni_va_list.cpp jni_call_boundary.cpp legacy_stdio.cpp)
 
 add_executable(roblox_jni_call_boundary_test EXCLUDE_FROM_ALL
   jni_call_boundary.cpp jni_call_boundary_test.cpp)
@@ -258,4 +205,4 @@ add_custom_command(TARGET roblox_jni_call_boundary_test POST_BUILD
   COMMENT "Running JNI native-call exception boundary checks")
 add_dependencies(roblox_jni_shim roblox_jni_call_boundary_test)
 
-install(TARGETS roblox_jni_shim jnivm logger ARCHIVE DESTINATION lib)
+install(TARGETS roblox_jni_shim ARCHIVE DESTINATION lib)

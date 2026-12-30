@@ -210,7 +210,11 @@ pub struct MappedObject {
     static_tls_offset: i64,
 }
 
+// SAFETY: `MappedObject` owns a unique anonymous mapping and only exposes
+// interior mutation through `&mut self` methods during construction.
 unsafe impl Send for MappedObject {}
+// SAFETY: the mapping is immutable after construction; interior mutation is
+// guarded by the type's exclusive `&mut self` methods.
 unsafe impl Sync for MappedObject {}
 
 impl MappedObject {
@@ -242,6 +246,8 @@ impl MappedObject {
             return Err(MapError::NoLoadSegments);
         }
 
+        // SAFETY: `span` is non-zero and the anonymous private mapping has no
+        // caller-provided address or file constraints.
         let ptr = unsafe {
             mmap_anonymous(
                 std::ptr::null_mut(),
@@ -256,6 +262,8 @@ impl MappedObject {
 
         const HUGE_PAGE_THRESHOLD: usize = 2 * 1024 * 1024;
         if span >= HUGE_PAGE_THRESHOLD {
+            // SAFETY: `ptr` and `span` describe the live anonymous mapping
+            // created above; the advice is best-effort and failures ignored.
             let _ = unsafe { madvise(ptr, span, Advice::LinuxHugepage) };
         }
 
@@ -314,6 +322,8 @@ impl MappedObject {
             let base_addr = load_base;
             let tls_off = obj.static_tls_offset;
 
+            // SAFETY: `obj` owns the writable mapping for its full `span`, and
+            // this temporary borrow ends before the mapping is made read-only.
             let bytes = unsafe { obj.image_bytes() };
             let mut image = reloc::SliceImage::new(img.abi, base_addr, tls_off, bytes);
             reloc::apply_rela(&mut image, &NullResolver, &relative)?;
@@ -391,6 +401,8 @@ impl MappedObject {
         }
 
         let resolved_nonnull = {
+            // SAFETY: `self` owns the mapped image, which was made writable
+            // above and is restored to its final protection afterwards.
             let bytes = unsafe { self.image_bytes() };
             let mut image = reloc::SliceImage::new(img.abi, load_base, tls_off, bytes);
             reloc::apply_rela(&mut image, resolver, &symbol_relas)?;
@@ -474,6 +486,8 @@ impl MappedObject {
             self.mprotect_segment_pages(seg, page_size, ProtFlags::READ | ProtFlags::WRITE)?;
         }
         {
+            // SAFETY: `self` owns the mapped image, which was made writable
+            // above and is restored to its final protection afterwards.
             let bytes = unsafe { self.image_bytes() };
             let mut image = reloc::SliceImage::new(img.abi, load_base, tls_off, bytes);
             for r in &to_apply {
@@ -537,6 +551,8 @@ impl MappedObject {
         }
 
         {
+            // SAFETY: `self` owns the mapped image, which was made writable
+            // above and is restored to its final protection afterwards.
             let bytes = unsafe { self.image_bytes() };
             let mut image = reloc::SliceImage::new(img.abi, load_base, 0, bytes);
             reloc::apply_rela(&mut image, &resolver, &tls_relas)?;
@@ -572,6 +588,8 @@ impl MappedObject {
             .get(file_off..file_end)
             .ok_or(MapError::SegmentOutOfFile(seg.file_offset))?;
 
+        // SAFETY: the bounds check ensures `seg_off..seg_off + filesz` lies
+        // inside the writable mapping owned by `self`.
         let dst = unsafe {
             let end = seg_off
                 .checked_add(filesz)
@@ -593,6 +611,8 @@ impl MappedObject {
             .and_then(|len| start.checked_add(len))
             .filter(|&end| end <= self.span)
             .ok_or(MapError::SpanOverflow("text range past span"))?;
+        // SAFETY: `start..end` is validated against the mapped segment span,
+        // and the icache operation touches only that range.
         unsafe {
             eclipse_sync_icache(
                 self.base.as_ptr().add(start).cast(),
@@ -636,6 +656,8 @@ impl MappedObject {
             return Err(MapError::SpanOverflow("protect range past span"));
         }
 
+        // SAFETY: `off..off + len` is validated against the mapping span and
+        // points into the anonymous mapping owned by `self`.
         unsafe {
             mprotect(
                 self.base.as_ptr().add(off).cast(),
@@ -665,6 +687,8 @@ impl MappedObject {
             return Err(MapError::SpanOverflow("relro range past span"));
         }
 
+        // SAFETY: `off..off + len` is validated against the mapping span and
+        // points into the anonymous mapping owned by `self`.
         unsafe {
             mprotect(
                 self.base.as_ptr().add(off).cast(),
@@ -691,11 +715,15 @@ impl MappedObject {
             return Err(MapError::SpanOverflow("read past span"));
         }
 
+        // SAFETY: `off + 8 <= self.span`, and `self.base` is the start of a
+        // live mapping of `self.span` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(off), 8) };
         Ok(u64::from_le_bytes(bytes.try_into().expect("8-byte slice")))
     }
 
     pub(crate) unsafe fn image_bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the caller guarantees the image is writable for the duration
+        // of the returned borrow, and `self.base`/`self.span` describe the map.
         unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), self.span) }
     }
 }

@@ -1,9 +1,6 @@
 // Rust-owned runtime state replacing the globals and atomics formerly held in
 // android_classes.cpp and init_params.cpp.
 
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
-
 static DISPLAY_SIZE: Mutex<(i32, i32)> = Mutex::new((1280, 720));
 static DISPLAY_WIDTH_MM: AtomicI32 = AtomicI32::new(0);
 static DISPLAY_HEIGHT_MM: AtomicI32 = AtomicI32::new(0);
@@ -122,10 +119,13 @@ fn read_total_ram_mb() -> i64 {
         return 0;
     };
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<i64>().ok()) {
-                return kb / 1024;
-            }
+        if let Some(rest) = line.strip_prefix("MemTotal:")
+            && let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<i64>().ok())
+        {
+            return kb / 1024;
         }
     }
     0
@@ -287,7 +287,7 @@ fn textbox_cell() -> &'static Mutex<TextboxState> {
 
 fn trace_textbox_info(source: &str, info: NativeTextBoxInfo) {
     eprintln!(
-        "[runtime] textbox spec ({source}): x={:.1} y={:.1} w={:.1} h={:.1} fontSize={:.1} multiline={} xAlign={} yAlign={} color={:#010x} font={} inputType={} returnKey={} manualFocus={} wrapped={} z14={}",
+        "[runtime] textbox spec ({source}): x={:.1} y={:.1} w={:.1} h={:.1} fontSize={:.1} multiline={} xAlign={} yAlign={} color={:#010x} font={} inputType={} returnKey={} manualFocus={} wrapped={} editable={} padding=({:.1},{:.1},{:.1},{:.1})",
         info.x,
         info.y,
         info.width,
@@ -302,7 +302,11 @@ fn trace_textbox_info(source: &str, info: NativeTextBoxInfo) {
         info.return_key_type,
         info.manual_focus_release,
         info.text_wrapped,
-        info.z14
+        info.editable,
+        info.padding_left,
+        info.padding_top,
+        info.padding_right,
+        info.padding_bottom
     );
 }
 

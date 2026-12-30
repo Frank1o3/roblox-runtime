@@ -442,10 +442,10 @@ impl<'a> ElfImage<'a> {
         }
 
         let phdr_vaddr = phdr_vaddr.unwrap_or_else(|| {
-            if let Some(first) = loads.first() {
-                if first.file_offset == 0 {
-                    return first.vaddr + e_phoff as u64;
-                }
+            if let Some(first) = loads.first()
+                && first.file_offset == 0
+            {
+                return first.vaddr + e_phoff as u64;
             }
             e_phoff as u64
         });

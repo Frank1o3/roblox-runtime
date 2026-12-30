@@ -4,7 +4,9 @@
 use jnivm::{JniValue, ObjectValue, ThreadEnv, Vm};
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+
+use std::sync::{Mutex, Once, OnceLock};
 
 fn attached_thread_env(vm: &Vm) -> ThreadEnv {
     vm.get_env().unwrap_or_else(|| vm.attach_current_thread())
@@ -54,6 +56,70 @@ mod tests {
     }
 
     #[test]
+    fn shell_flag_callback_returns_a_non_null_string_array() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+        register(&vm).unwrap();
+
+        let helper_class = vm
+            .find_class("com/roblox/client/startup/NativeHelper")
+            .unwrap();
+        let helper = vm
+            .new_local_object(&env, helper_class, ObjectValue::Opaque)
+            .unwrap();
+        let method = vm
+            .find_method(
+                helper_class,
+                "gameActivity_getShellFlagKeys",
+                "()[Ljava/lang/String;",
+                false,
+            )
+            .unwrap();
+        let JniValue::Object(Some(array)) = vm.invoke_method(method, Some(helper), &[]).unwrap()
+        else {
+            panic!("shell flag callback returned null");
+        };
+        assert_eq!(vm.object_array_length(&env, array).unwrap(), 0);
+
+        let populated = new_shell_flag_keys_array(
+            &vm,
+            &env,
+            &["FFlagExample".to_owned(), "FIntExample".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(vm.object_array_length(&env, populated).unwrap(), 2);
+        let first = vm
+            .object_array_element(&env, populated, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vm.object_value(&env, first).unwrap(),
+            ObjectValue::String("FFlagExample".encode_utf16().collect())
+        );
+    }
+
+    #[test]
+    fn init_params_pioneer_place_id_defaults_to_no_pioneer_launch() {
+        let vm = Vm::new();
+        let env = vm.attach_current_thread();
+        register(&vm).unwrap();
+
+        let class = vm
+            .find_class("com/roblox/engine/jni/autovalue/InitParams")
+            .unwrap();
+        let object = vm
+            .new_local_object(&env, class, ObjectValue::Opaque)
+            .unwrap();
+        let method = vm
+            .find_method(class, "pioneerPlaceId", "()J", false)
+            .unwrap();
+        assert_eq!(
+            vm.invoke_method(method, Some(object), &[]).unwrap(),
+            JniValue::Long(0)
+        );
+    }
+
+    #[test]
     fn motion_and_key_event_hooks_serve_rust_owned_event_data() {
         let vm = Vm::new();
         let env = vm.attach_current_thread();
@@ -92,8 +158,14 @@ mod tests {
                 ],
             },
         );
-        assert_eq!(motion_get_source(&vm, Some(motion), &[]), JniValue::Int(0x0000_1002));
-        assert_eq!(motion_get_pointer_count(&vm, Some(motion), &[]), JniValue::Int(2));
+        assert_eq!(
+            motion_get_source(&vm, Some(motion), &[]),
+            JniValue::Int(0x0000_1002)
+        );
+        assert_eq!(
+            motion_get_pointer_count(&vm, Some(motion), &[]),
+            JniValue::Int(2)
+        );
         assert_eq!(
             motion_get_pointer_id(&vm, Some(motion), &[JniValue::Int(1)]),
             JniValue::Int(9)
@@ -115,7 +187,10 @@ mod tests {
             JniValue::Float(2.0)
         );
         remove_motion_event(motion);
-        assert_eq!(motion_get_pointer_count(&vm, Some(motion), &[]), JniValue::Int(0));
+        assert_eq!(
+            motion_get_pointer_count(&vm, Some(motion), &[]),
+            JniValue::Int(0)
+        );
 
         let key_class = vm.find_class("android/view/KeyEvent").unwrap();
         let key = vm
@@ -138,10 +213,16 @@ mod tests {
                 unicode_char: 'a' as i32,
             },
         );
-        assert_eq!(key_get_source(&vm, Some(key), &[]), JniValue::Int(0x0000_0101));
+        assert_eq!(
+            key_get_source(&vm, Some(key), &[]),
+            JniValue::Int(0x0000_0101)
+        );
         assert_eq!(key_get_key_code(&vm, Some(key), &[]), JniValue::Int(29));
         assert_eq!(key_get_scan_code(&vm, Some(key), &[]), JniValue::Int(30));
-        assert_eq!(key_get_unicode_char(&vm, Some(key), &[]), JniValue::Int('a' as i32));
+        assert_eq!(
+            key_get_unicode_char(&vm, Some(key), &[]),
+            JniValue::Int('a' as i32)
+        );
         remove_key_event(key);
         assert_eq!(key_get_key_code(&vm, Some(key), &[]), JniValue::Int(0));
     }

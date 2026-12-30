@@ -1,14 +1,14 @@
 # Native-code migration plan for roblox-runtime
 
-Status: **Mixed Rust/C++ runtime. The Rust ELF mapper is the active engine loader,
-but the runtime still builds project-owned native compatibility targets and a
-companion C++ JNI VM.**
+Status: **Mixed Rust/C++ runtime. The Rust ELF mapper is the active engine loader
+and the Rust `jnivm` VM is the sole JNI VM, but the runtime still builds
+project-owned native compatibility targets for ABI, logging, and audio.**
 
 Goal: migrate or remove each project-owned C/C++ target only after its callers,
 ABI behavior, parity tests, and manual evidence justify the change. The current
-workspace is not Rust-only: builds still require CMake, Clang/Clang++, and
-initialized native dependencies. System libraries and dependencies that bring
-their own native code are tracked separately.
+workspace is not Rust-only: builds still require CMake and Clang/Clang++, plus
+host development headers for enabled audio backends. System libraries and
+dependencies that bring their own native code are tracked separately.
 
 ### User-directed scope adjustment
 
@@ -24,9 +24,9 @@ lifecycle; `crates/jni-bridge` (package `roblox-jni-bridge`) owns the regular
 JNI-facing integration, Android/Roblox class hooks, and GameActivity callbacks.
 The public `roblox_runtime::jni` facade remains stable. Platform services such
 as audio, battery, storage, deep links, and system paths stay in their
-appropriate subsystem crates. Finish the observed JNI VM and bridge hooks, then
-remove the companion C++ VM and its fallback references before continuing with
-the other native C++ subsystems.
+appropriate subsystem crates. The observed JNI VM and bridge hooks now run on the
+single Rust VM; the former companion C++ VM and its fallback references have been
+removed. Continue with the other native C++ subsystems.
 
 ---
 
@@ -100,17 +100,17 @@ Other provenance details from that review remain relevant:
 1. cordial's `NOTICE` identifies Apache-2.0-derived portions from mocktail.
    Keep the corresponding file-level notices; the repository GPL declaration
    is not permission to remove upstream attribution or terms.
-2. `third_party/libjnivm` and `third_party/mcpelauncher-linker` are MIT
-   projects. The direct ByteBuffer adaptation from libjnivm is documented in
-   `crates/jnivm/LIBJNIVM-NOTICE.md`; the Eclipse-derived linker files are
-   documented in `crates/linker/ECLIPSE-NOTICE.md`. Other future ports must
-   not retain copied reference-project implementation code without a
+2. The former `third_party/libjnivm` and `third_party/mcpelauncher-linker`
+   submodules were MIT projects. The direct ByteBuffer adaptation from libjnivm
+   is documented in `crates/jnivm/LIBJNIVM-NOTICE.md`; the Eclipse-derived linker
+   files are documented in `crates/linker/ECLIPSE-NOTICE.md`. Other future ports
+   must not retain copied reference-project implementation code without a
    documented license and provenance review.
 ---
 
 ## A. Inventory of `crates/native-sys/native/` and `third_party/`, and target crates
 
-### A.0 Re-verified build graph (2026-11-15)
+### A.0 Re-verified build graph (2026-12-29)
 
 The following is from the current manifests, `build.rs` files, and
 `crates/native-sys/native/CMakeLists.txt`; it supersedes conflicting older rows in this document.
@@ -119,11 +119,11 @@ The runtime workspace still builds project-owned C++:
 | target / edge | verified current effect | status |
 | --- | --- | --- |
 | `roblox-native-sys` (`crates/native-sys/build.rs`) | Runs CMake with Clang/Clang++ for `crates/native-sys/native/`; the crate is a transitive dependency of `roblox-abi` and `roblox-jni-bridge`. | live build infrastructure |
-| `roblox_liblog` | Compiles `liblog.cpp`, `system_paths.cpp`, `opensles.cpp`, the PipeWire/Pulse/ALSA/OSS sources, and `thread_trace.cpp`. `roblox-abi/build.rs` links the archive; `crates/abi/src/bionic/mod.rs` calls `roblox_liblog_symbols` to obtain its symbols. `getaddrinfo/freeaddrinfo` are now registered directly from `crates/abi/src/bionic/netdb.rs`. | live; remaining per-symbol Rust ownership/parity incomplete |
-| `roblox_jni_shim` | Compiles JNI shim, Android/GameActivity/init/service/audio/platform hook sources and links `jnivm`. `roblox-jni-bridge/build.rs` links it. | live; Rust VM is already used, but C++ hook callers and compatibility VM remain |
-| CMake `jnivm` and `logger` | Built from `third_party/libjnivm` and `crates/native-sys/native/jnivm_logger/log.cpp`; `roblox_jni_shim` links `jnivm`, and the bridge links both archives. | live C++ VM/build dependency |
+| `roblox_liblog` | Compiles `liblog.cpp`, `system_paths.cpp`, `opensles.cpp`, and the PipeWire/Pulse/ALSA/OSS sources. `roblox-abi/build.rs` links the archive; `crates/abi/src/bionic/mod.rs` calls `roblox_liblog_symbols` to obtain its symbols. `getaddrinfo/freeaddrinfo` and `pthread_create` are now registered directly from `crates/abi/src/bionic/{netdb.rs,pthread.rs}`. | live; remaining per-symbol Rust ownership/parity incomplete |
+| `roblox_jni_shim` | Compiles `jni_va_list.cpp`, `jni_call_boundary.cpp`, and `legacy_stdio.cpp`; `roblox-jni-bridge/build.rs` links it. | live narrow host-ABI helpers; JNI VM and hooks are Rust-owned |
+| `roblox_jni_call_boundary_test` | Built as a dependency of `roblox_jni_shim` and run POST_BUILD; compiles `jni_call_boundary.cpp` and its test. | live build-time C++ test |
 | `roblox_pipewire_backend_test` | Conditional on PipeWire headers; built as a dependency of `roblox_liblog` and run as a POST_BUILD command. It compiles PipeWire/Pulse/ALSA/OSS sources plus its test. | live build-time C++ test |
-| `roblox_permissions_transport_test` | Built as a dependency of `roblox_jni_shim` and run POST_BUILD; compiles `permissions_transport.cpp` and its test with libjnivm headers. | live build-time C++ test |
+| `third_party/libjnivm` | Removed from the build graph and checkout; the JNI VM is `crates/jnivm`. | removed |
 | linker C++ shim | No linker shim target/source is in the current CMake file. Runtime uses `crates/linker`; old linker-shim rows elsewhere in this document are stale. | Rust linker is current; confirm no residual link caller |
 | `third_party/libbadcpu` | No reference from current Cargo/build/CMake targets or runtime call sites found in scoped project paths; runtime maps host-architecture ELF directly. | unused and removed |
 | `third_party/mocktail-webview` | No build target or runtime call site found. The live client webview is `src/webview.rs`; remaining native comment mentions describe provenance/context, not linkage. | unused and removed |
@@ -136,26 +136,22 @@ inventory.
 
 ### A.1 What `crates/native-sys/native/` builds (CMakeLists.txt)
 
-The current file defines four static libraries and two test executables; the
+The current file defines two static libraries and two test executables; the
 PipeWire test is conditional on headers:
 
 | library | files | consumers |
 | --- | --- | --- |
-| `roblox_liblog` | liblog, system_paths, OpenSL and PipeWire/Pulse/ALSA/OSS backends, thread_trace | `crates/abi/build.rs` links it; its symbol table is read by `crates/abi/src/bionic/mod.rs` |
-| `roblox_jni_shim` | jni_shim + Android, GameActivity, init params, service, audio, platform and unanswered-class hooks | `crates/jni-bridge/build.rs` links it, plus `jnivm` and `logger` |
-| `logger` | `jnivm_logger/log.cpp` | passed into `libjnivm`'s `HAVE_LOGGER` seam |
-| `jnivm` | `third_party/libjnivm` subdirectory target | linked by `roblox_jni_shim` and the Rust bridge |
+| `roblox_liblog` | liblog, system_paths, OpenSL and PipeWire/Pulse/ALSA/OSS backends | `crates/abi/build.rs` links it; its symbol table is read by `crates/abi/src/bionic/mod.rs` |
+| `roblox_jni_shim` | jni_va_list, jni_call_boundary, legacy_stdio | `crates/jni-bridge/build.rs` links it |
+| `roblox_jni_call_boundary_test` | typed native-call exception boundary test executable | dependency of `roblox_jni_shim`; POST_BUILD runs it |
 | `roblox_pipewire_backend_test` | conditional PipeWire backend test executable | dependency of `roblox_liblog`; POST_BUILD runs it |
-| `roblox_permissions_transport_test` | permissions response test executable | dependency of `roblox_jni_shim`; POST_BUILD runs it |
 
-Current CMake POST_BUILD tests are `pipewire_backend_test.cpp` (conditional on
-PipeWire headers) and `permissions_transport_test.cpp`. No other native test or
-probe source named in the historical inventory is present in the current
-`crates/native-sys/native/` tree. The Rust audio crate contains tests and probe examples; compare
-their current scenarios rather than relying on historical port counts.
-Patch: `patches/linker-constructor-deferral.patch` adds
-`mcpelauncher_defer_next_ctors` / `mcpelauncher_run_deferred_ctors` /
-`mcpelauncher_set_realpath` to the submodule's `linker.cpp`.
+Current CMake POST_BUILD tests are `jni_call_boundary_test.cpp` and
+`pipewire_backend_test.cpp` (conditional on PipeWire headers). No other native
+test or probe source named in the historical inventory is present in the current
+`crates/native-sys/native/` tree. The Rust audio crate contains tests and probe
+examples; compare their current scenarios rather than relying on historical port
+counts.
 
 ### A.2 Per-file inventory and target
 
@@ -181,7 +177,7 @@ still follows the checked-in CMake target, not the crate layout):
 | `system_paths.cpp` (350) | Native table now retains `stat`, `lstat`, `opendir`, `realpath`, `statvfs`, `open`, and `__open_2`, plus the optional trace setter. Rust owns and registers `access`, `readlink`, `fopen`, `mkdir`, `unlink`, and `rename` in `crates/abi/src/bionic/system_paths.rs`, using configured root state from `crates/android/src/system.rs`. C++ definitions/table entries for those six functions are removed. | **partially ported**; retained functions are structure-sensitive or variadic; parity tests cover Rust remapping and registration. |
 | `netdb_compat.cpp` (206) | `roblox_getaddrinfo/freeaddrinfo` table | **ported and removed**; `crates/abi/src/bionic/netdb.rs` exports the bionic-layout resolver and symbol table. Focused tests cover numeric IPv4 layout/freeing, bionic error mapping, and registration. |
 | `legacy_stdio.cpp` (103) | `roblox_legacy_{fflush,fclose,fseek,ftell,fputs,setvbuf,fread,fwrite,vfprintf,fprintf}` | **TODO** → `crates/abi/bionic/legacy_stdio.rs` (Rust already owns `__sF` and exports `roblox_legacy_sf_base/stride`) |
-| `thread_trace.cpp` (173) | `roblox_pthread_create`, `roblox_set_thread_trace`, table (`pthread_create`) | **TODO** → `crates/abi/bionic/pthread.rs` (AArch64-specific pthread wrappers are preliminary ABI groundwork only; the ELF linker rejects non-x86-64 hosts) |
+| `thread_trace.cpp` (173) | `roblox_pthread_create`, `roblox_set_thread_trace`, table (`pthread_create`) | **Ported and removed**; `crates/abi/src/bionic/pthread.rs` owns `pthread_create`, aarch64 attr translation, and optional `RBX_RUNTIME_TRACE_THREADS` logging (naked-asm entry captures the caller on x86-64 and aarch64). Tests cover registration, untraced/traced execution, and aarch64 attr round-trip |
 | `audio_probe.cpp`, `alsa/pulse_backend_probe.cpp` | none | Rust examples exist under `crates/audio/examples/`; current native tree has no probe source. Compare scenarios before declaring all cases ported. |
 | `pipewire_backend_test.cpp` | PipeWire queue/backend behavior | Still a CMake POST_BUILD test target; compare its cases with Rust tests before removal. |
 | `aaudio_input_callback_test.cpp`, `aaudio_input_test.cpp` | AAudio callback/input behavior | No matching native source is present in the current tree; Rust tests/examples are present. Historical test counts above are not a current source inventory. |
@@ -232,20 +228,20 @@ and verify start/stop/release transitions before removing those C++ hooks.
 
 | C++ file | exports | target |
 | --- | --- | --- |
-| `jni_shim.cpp` | Rust owns JavaVM creation, `JNIEnv` access, `JNI_OnLoad`, and the native-registration registry; GameActivity native lookup now queries Rust directly | **Remaining:** compatibility VM class/object hooks, C++ reference/frame fallback operations, class-dump diagnostics, and target-ABI `va_list` decoding still use this shim/libjnivm |
-| `android_classes.cpp` (2,037) | `roblox_register_android_classes` + 20 textbox/identity/app-ready exports; 10+ classes (StringBridge, DeviceStaticParams, NativeTextBoxInfo, NativeGL/Locale/UserJavaInterface, LoggingProtocol, SessionReporter, VideoCodecCapability, MediaCodecInfoUtils, BuildVersion…) | port reached Java hooks to `crates/jni-bridge`; state sinks remain in their subsystem APIs where applicable |
-| `game_activity.cpp` | AGDK touch/scroll, text/IME, lifecycle, surface, and startup drivers; registers GameActivity/MotionEvent/KeyEvent/State/InputConnection/AssetManager/Configuration/ClassLoader; queries Rust-owned RegisterNatives entries for direct host callbacks. Primitive mouse, keyboard, touch, keyboard-size, and gamepad JNI calls now use the Rust VM directly. | keep Rust caller drivers in `crates/jni-bridge/game_activity`; migrate remaining required class/object behavior based on observed calls |
-| `init_params.cpp` (3,100) | 31 externs; ~19 classes (DisplayMetrics, Configuration, Point, DeviceUtils, Insets, Surface, Map/ArrayList/List, Locale, LocaleList, NativeFlagsInitResult, JSONObject, ClientLocalFlags, NativeHelper, LocalStorageManager, Resources, Activity, DeviceParams, PlatformParams, InitParams, StartAppParams) | port only reached hooks to `crates/jni-bridge`; verify descriptors against dex and runtime traces |
+| `jni_shim.cpp` | Former companion C++ VM shim | **Removed**; Rust owns JavaVM creation, `JNIEnv` access, `JNI_OnLoad`, references, local frames, and registration. Target-ABI `va_list` decoding moved to `jni_va_list.cpp`; the unused class-dump diagnostic API was removed |
+| `android_classes.cpp` (2,037) | Former Android/Roblox classes and state helpers | **Removed**; Rust hooks and state live in `crates/jni-bridge` (`hooks/runtime_state.rs`, `hooks/builtins.rs`, `game_activity/*`) |
+| `game_activity.cpp` | Former AGDK touch/scroll, text/IME, lifecycle, surface, and startup drivers | **Removed**; Rust drivers and registrations live in `crates/jni-bridge/src/game_activity/` |
+| `init_params.cpp` (3,100) | Former initialization param classes and startup drivers | **Removed**; Rust implementations live in `crates/jni-bridge/src/hooks/` and `crates/jni-bridge/src/game_activity/` |
 | `accessibility.cpp` (802) | 7 externs + AT-SPI bridge structs; measured dead on Android | **Ported to Rust** in `crates/jni-bridge/src/accessibility.rs`; its node/event state and JNI hooks are Rust-owned, and the C++ translation unit is removed. The client AT-SPI transport remains separate. |
-| `cookies.cpp` (280) | 3 externs; JNICookieProtocol classes | port JNI registration to `crates/jni-bridge`; cookie handling remains in the owning session/service API and must never log cookie values |
-| `deeplink.cpp` (269) | 5 externs; attacker-shape rules | port reached JNI hooks to `crates/jni-bridge`; URL validation stays in the existing Rust `src/deeplink.rs` |
-| `clipboard.cpp` (641) | 5 messagebus externs (root `src/webview.rs` and `src/permissions.rs` call `roblox_messagebus_subscribe/set_request_handler_async`) | port JNI registrations to `crates/jni-bridge`; route payloads to existing Rust services |
-| `permissions_transport.h/.cpp` | dual-response delivery logic used by the native clipboard hook; native transport contract tests | equivalent Rust ordering/error tests now run in `roblox-runtime/src/permissions.rs`; the C++ helper remains compiled and used by `clipboard.cpp` pending migration of that hook |
-| `local_storage.cpp` (705) | `roblox_local_storage_set_platform_impl`, `roblox_update_screen_orientation`; consumes 4 Rust exports that already exist in `crates/android/src/local_storage.rs` | port JNI registrations to `crates/jni-bridge`; route payloads to existing Rust services (or `crates/android` — it is storage policy; Q1 covers) |
-| `legacy_stdio.cpp`, `platform_classes.cpp` (205), `unanswered_classes.cpp` (343) | platform classes (ActivityThread/Application), unanswered classes (NetworkUtils with the engine's misspelled `getPublicIPv4Addresseses`, AppRtcDeviceWrapper, memstorage/Connection, BuildInfo) | port JNI registrations to `crates/jni-bridge`; route payloads to existing Rust services |
+| `cookies.cpp` (280) | Former JNICookieProtocol classes | **Removed**; Rust hooks in `crates/jni-bridge`; cookie handling stays in the owning session/service API and never logs cookie values |
+| `deeplink.cpp` (269) | Former deeplink JNI hooks | **Removed**; Rust hooks in `crates/jni-bridge`; URL validation stays in the existing Rust `src/deeplink.rs` |
+| `clipboard.cpp` (641) | Former messagebus/clipboard hooks | **Removed**; Rust hooks in `crates/jni-bridge` route payloads to existing Rust services |
+| `permissions_transport.h/.cpp` | Former native clipboard transport helper and tests | **Removed**; equivalent Rust ordering/error tests run in `roblox-runtime/src/permissions.rs` |
+| `local_storage.cpp` (705) | Former local-storage/orientation JNI hooks | **Removed**; Rust hooks in `crates/jni-bridge` route payloads to existing Rust services and `crates/android` |
+| `legacy_stdio.cpp`, `platform_classes.cpp` (205), `unanswered_classes.cpp` (343) | `legacy_stdio.cpp` remains a narrow stdio helper; the former platform/unanswered classes (ActivityThread/Application, NetworkUtils, AppRtcDeviceWrapper, memstorage/Connection, BuildInfo, etc.) | `legacy_stdio.cpp` stays in `roblox_jni_shim`; platform/unanswered C++ sources removed, with class registrations in Rust `crates/jni-bridge` |
 | `battery.cpp` (349) | BatteryStatus boxed fields + two native-call helpers | ported to `crates/jni-bridge/src/battery.rs`; reads are shared from `crates/android/src/battery.rs`; report natives remain unobserved and have no caller |
-| `insets.h` (81) | shared Insets class so a hook can return it | becomes a plain Rust hook returning an object — the C++ descriptor-derivation reason for its existence disappears |
-| `jnivm_logger/log.cpp` (112) | `Log::debug` seam capturing "Constructed Unresolved symbol" | replaced by `crates/logging` + a `jnivm` unresolved-report hook (jnivm already logs through roblox-logging; needs the same `crate::unimplemented` recording) |
+| `insets.h` (81) | Former shared C++ Insets helper | **Removed** with `init_params.cpp`; Rust hooks create objects in the Rust VM |
+| `jnivm_logger/log.cpp` (112) | Former `libjnivm` logger seam | **Removed**; `crates/jnivm/src/unresolved.rs` records JNI lookups directly into `roblox-abi`'s gap inventory |
 
 **Linker group → `crates/linker`:**
 
@@ -253,7 +249,7 @@ and verify start/stop/release transitions before removing those C++ hooks.
 | --- | --- | --- |
 | historical `shim.cpp` | old `roblox_linker_*` C ABI over the launcher linker | unused and removed; no such file or CMake target exists in the current tree |
 | historical `third_party/mcpelauncher-linker` | bionic linker and constructor-deferral patch | removed; current engine loader is `crates/linker` |
-| `third_party/libjnivm` (632 KB, MIT, fake-jni ancestry) | companion C++ class/object VM used by native compatibility hooks | Rust owns JavaVM state and JNI native registrations, but C++ class/object and reference fallbacks remain; do not remove until their callers and lifetimes are migrated |
+| `third_party/libjnivm` (632 KB, MIT, fake-jni ancestry) | Former companion C++ class/object VM | **Removed**; `crates/jnivm` is the sole JavaVM. Its MIT-derived ByteBuffer adaptation remains documented in `crates/jnivm/LIBJNIVM-NOTICE.md` |
 | `third_party/libbadcpu` | Scoped build and caller search found no use; host-architecture ELF mapping is Rust. | unused and removed |
 | `third_party/mocktail-webview` | Scoped build and caller search found no use; client webview is `src/webview.rs`. | unused and removed |
 
@@ -261,9 +257,10 @@ and verify start/stop/release transitions before removing those C++ hooks.
 
 ## B. jnivm parity
 
-The remaining C++ compatibility hooks use libjnivm's API; `crates/jnivm` owns
-Roblox's JavaVM and implements only the observed JNI surface. Rust method/field
-lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
+All Roblox JNI hooks use the Rust `jnivm` VM; `crates/jnivm` owns Roblox's
+JavaVM and implements only the observed JNI surface. Rust method/field lookups no
+longer dispatch to C++ fallback hooks, and the former companion VM has been
+removed. Capability-by-capability:
 
 | capability the C++ shims use | crates/jnivm status |
 | --- | --- |
@@ -272,7 +269,7 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
 | `<init>` static-factory rewrite | ✓ jnivm rewrites instance `<init>` lookups to a static factory signature (matches libjnivm's behavior; descriptor check must model it) |
 | `shared_from_this` (hooks hand their own object to engine natives / detached threads) | ✓ equivalent: hooks receive `ObjectId` receiver and can hand objects back via `class_ref`/object values; no borrow-splitting hazard like the C++ one |
 | direct ByteBuffers (`NewDirectByteBuffer`/`GetDirectBufferAddress`/capacity; AudioRecord.read feeds engine-recorded audio this way) | ✓ `ObjectValue::DirectByteBuffer` + ABI entries |
-| process-wide attach for engine-created threads (`process_env` attaching on demand) | ~ `attach_current_thread` exists and `current_env()` is per-thread; the call and exception ABI entries auto-attach through `attached_thread_env` (mirroring the C++ shim's attach-on-demand), while array/string entries validate the passed env against the thread-local handle via `env_token` and do not attach. **gap**: unify the two entry styles or auto-attach at hook entry / `pthread_create` override (thread_trace port is the natural place, mirroring `process_env`) |
+| process-wide attach for engine-created threads (`process_env` attaching on demand) | ~ `attach_current_thread` exists and `current_env()` is per-thread; the call and exception ABI entries auto-attach through `attached_thread_env` (mirroring the C++ shim's attach-on-demand), while array/string entries validate the passed env against the thread-local handle via `env_token` and do not attach. **gap**: unify the two entry styles or auto-attach at hook entry / `pthread_create` override (the Rust `pthread_create` hook is the natural place, mirroring `process_env`) |
 | strings | ✓ UTF-16 String objects, `Get/ReleaseStringChars`, `Get/ReleaseStringUTFChars` with buffers retained until the matching release call; `NewStringUTF(null)→""` parity |
 | arrays | ✓ byte arrays complete (AudioRecord path); object arrays complete; all eight primitive element types (boolean, char, short, int, long, float, double) now have full JNI ABI entries — New/Get/Release/GetRegion/SetRegion — driven by a sealed `PrimitiveElement` trait and generic VM methods, covered by VM-level unit tests. Needed by init_params (`Map`/`List` paths, `getSupportedRefreshRates` int arrays) |
 | Call*MethodV/A return variants | ✓ Object/Boolean/Int/Long/Void hand-written; Char/Short/Float/Double generated by a macro over the same invoke/invoke_a path (instance + static, V + A). init_params reads floats (`dpiScale`, `refreshRate`); battery reads Float. The variadic `...` slots stay unwired by design — hooks port onto the V/A entries |
@@ -282,12 +279,14 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
 | `NewObjectV/A`, AllocObject | ~ `<init>` factory trick works; `AllocObject` falls to descriptor-correct zero values — acceptable unless the dex check shows use |
 | JNI table completeness | ~ `env_table()` leaves unlisted entries null; enumerate engine's used entries from the dump-classes inventory and fill |
 | GC (`gc()`, GcStats) | ✓ Rust mark-and-sweep; JNI string buffers are independently retained until their matching `ReleaseString*Chars` call |
-| unresolved reporting ("Constructed Unresolved symbol") | ~ jnivm logs unresolved via roblox-logging; **gap**: feed the same inventory the C++ `logger` fed `crate::unimplemented` (kind=JNI), so `unimplemented::report` stays populated |
+| unresolved reporting ("Constructed Unresolved symbol") | ✓ `crates/jnivm/src/unresolved.rs` records invented methods and fields directly into `roblox-abi`'s `Kind::Jni` gap inventory |
 | VM lifecycle | ~ `DestroyJavaVM` → JNI_ERR (parity with libjnivm's behavior here is fine); `JNI_VERSION_1_6` ✓ |
 
 
 
-### Latest JNI migration progress (2026-11-15)
+### JNI migration progress log (chronological; later entries supersede earlier ones)
+
+#### 2026-11-15
 
 - Removed the disabled Rust-to-C++ method and field fallback dispatcher,
   companion object mirroring APIs, and their C++ exports. Unimplemented methods
@@ -295,16 +294,17 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
   behavior.
 - `roblox-jni-bridge::jni` now forwards JavaVM creation, `JNIEnv` access, and
   `JNI_OnLoad` directly to `jnivm`. Removed the obsolete C++ traced-VM wrappers.
-- The C++ compatibility VM is **still required** by native Android/GameActivity
-  hooks for class/object conversion, reference ownership, and local-frame
-  operations. GameActivity callbacks now query native pointers from Rust's
-  `RegisterNatives` registry; this removes the duplicate native registry, not
-  the C++ VM dependency. `libjnivm`, CMake, and `roblox-native-sys` remain.
+- At this point the C++ compatibility VM was still required by native
+  Android/GameActivity hooks for class/object conversion, reference ownership,
+  and local-frame operations. GameActivity callbacks queried native pointers
+  from Rust's `RegisterNatives` registry; this removed the duplicate native
+  registry, not the C++ VM dependency. `libjnivm`, CMake, and
+  `roblox-native-sys` remained then.
 - Manual release-build observation: the user reported a signed-in session and
   loaded experience; stopping the client ended in SIGSEGV. See `README.md` for
   the shutdown observation and its limits.
 
-### JNI and Android follow-up (2026-11-21)
+#### 2026-11-21 — JNI and Android follow-up
 
 - The attached release log showed five Android NDK thermal lookups, the
   AAsset sequential-read lookup, and `AAudioStream_waitForStateChange` reaching
@@ -328,15 +328,15 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
   and terminate callbacks before releasing the host surface. The available
   coredump record has no core attached and only reports a zero instruction
   pointer; graceful shutdown remains unverified.
-- Rust `jnivm` now recognizes live references owned by the companion VM and
-  delegates reference promotion, local-frame operations, deletion, and identity
+- Rust `jnivm` then recognized live references owned by the companion VM and
+  delegated reference promotion, local-frame operations, deletion, and identity
   comparison to that owner. A release `--launch` run reached signed-in Home and
   started the saved experience without reproducing the earlier
-  `NewGlobalRef` warning or `FMOD.getAssetManager` lookup. This is a compatibility
-  bridge, not a pure-Rust replacement: C++ still owns these objects and still
-  implements most Android/GameActivity/service hooks.
+  `NewGlobalRef` warning or `FMOD.getAssetManager` lookup. That was a temporary
+  compatibility bridge; it was removed on 2026-12-29 once the C++ hooks and
+  objects were retired.
 
-### Direct primitive input JNI calls (2026-12-28)
+#### 2026-12-28 — direct primitive input JNI calls
 
 - `NativeInputInterface.nativePassMouseMove`, `nativePassMouseButton`,
   `nativePassMouseWheel`, `nativePassInput`, and all six gamepad natives, plus
@@ -345,14 +345,72 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
 - Their twelve C++ forwarding functions were removed from
   `crates/native-sys/native/game_activity.cpp`. These event paths no longer
   pass the primary VM's registered native functions a `JNIEnv` from the
-  companion VM. AGDK text/object event and lifecycle drivers still use the
-  compatibility bridge while their Rust parity work remains.
+  companion VM. At that point AGDK text/object event and lifecycle drivers still
+  used the compatibility bridge; they were migrated before the companion VM was
+  removed on 2026-12-29.
 - Direct calls now pass through typed functions in
   `jni_call_boundary.cpp`, which preserve the former C++ `try`/`catch` behavior
   and report standard and non-standard exceptions to Rust. The CMake boundary
   check exercises normal return, `std::exception`, and unknown exception paths.
 - `cargo check --workspace --locked` builds the shim and runs its CMake
   post-build checks. Live input parity remains pending.
+
+#### 2026-12-29 — single Rust JNI VM
+
+- Removed the companion libjnivm VM, its C++ logger seam, the remaining
+  `android_classes.cpp`, `init_params.cpp`, `platform_classes.cpp`,
+  `unanswered_classes.cpp`, `insets.h`, and `jni_shim.cpp` translation units, and
+  the `third_party/libjnivm` submodule.
+- Removed all `roblox_jni_compat_*` cross-VM reference/frame fallbacks from
+  `crates/jnivm`; references, local frames, and identity comparison are now
+  pure Rust VM behavior.
+- Retained the required C++ exception boundary (`jni_call_boundary.cpp` and its
+  POST_BUILD test), `legacy_stdio.cpp`, and split `va_list` decoding into
+  `jni_va_list.cpp`. `roblox_jni_shim` and `roblox_liblog` remain linked by
+  `roblox-jni-bridge`.
+- Removed the temporary `init_compat_bridge` startup call and the unused
+  `jni::dump_classes` companion-VM diagnostic API.
+- `cargo check --workspace --locked` and `cargo build --workspace --locked`
+  succeed. Live input, text/IME, and lifecycle parity remain unverified.
+
+#### 2026-12-29 — observed startup JNI gaps
+
+- Z-WORD DEX inspection confirmed `NativeHelper.gameActivity_getShellFlagKeys`
+  is a public instance method returning `String[]`. Its byte-backed body walks
+  typed shell flag entries and returns `ArrayList.toArray(new String[0])`.
+  The Rust hook now returns a non-null `String[]` containing configured
+  `FFlag`, `FInt`, and `FString` keys; the empty configuration case returns a
+  zero-length array.
+- Implemented the observed `InitParams.pioneerPlaceId()J` method with zero as
+  the absent optional Pioneer launch ID. Added the two observed Home page
+  callbacks. Registered the native-only startup classes before `JNI_OnLoad` so
+  `RegisterNatives` can bind to those class records instead of placeholders.
+- Registered static
+  `OtaConfigHandler.onPatchLoadedFromNative(String,long,long)`. It is a
+  deliberate no-op because this desktop runtime has no Android OTA promotion
+  map or telemetry backend.
+- `jnivm` now accepts valid JNI array class descriptors such as
+  `[Ljava/lang/String;`; unit tests cover valid and malformed descriptors and
+  the typed shell-flag array.
+- Targeted `jnivm`, `roblox-jni-bridge`, and `roblox-runtime` tests pass. A
+  release `--launch` now reaches Home, the Home interactive callback, and a
+  real experience-loaded callback without the prior null-array warning. The
+  observed session still ends after a Wayland `wl_shm.create_pool` `EBADF`, so
+  stable gameplay is not yet verified.
+- The latest user-run log reached experience `6884319169`, opened the host
+  capture stream, then stopped after the unimplemented
+  `WebRtcAudioManager.setMicrophoneMute(Z)V` lookup. The run ended with
+  `SIGKILL`, not the earlier `SIGSEGV`. The manager mute hook now reuses the
+  microphone PCM mute state. `webrtc_manager_init` also refuses a missing or
+  null native manager handle before calling `nativeCacheAudioParameters`; the
+  earlier native crash still needs a live rerun to establish whether that guard
+  covers its cause.
+- Z-WORD confirmed both `NativeTextBoxInfo` constructor overloads in the APK:
+  the 15-argument form and the 19-argument form with `editable` and four
+  paddings. Both now map into Rust text-box state. Implemented
+  `String.getBytes(String)` for UTF-8, UTF-16, ASCII, and Latin-1 so Java-side
+  text delivery no longer receives a null byte array for those charsets.
+  Input and voice-chat behavior still need live verification.
 
 ### Rust-owned text-box query path
 
@@ -361,9 +419,9 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
   constructor registry that creates `NativeTextBoxInfo`; the enclosing Rust
   local frame is popped on success, null return, and native exception.
 - Removed the C++ object cast and `process_env()` use from
-  `android_classes.cpp`. The C++ `NativeTextBoxInfo` registration remains in
-  the companion VM for other legacy callers, so this retires one driver path,
-  not the companion VM or all object ownership fallbacks.
+  `android_classes.cpp`. At that point the C++ `NativeTextBoxInfo` registration
+  remained for other legacy callers; it was removed with the companion VM on
+  2026-12-29.
 - The shared C++ exception boundary now also handles object-returning JNI
   natives and checks that exception path in its CMake test.
 
@@ -378,8 +436,8 @@ lookups no longer dispatch to C++ fallback hooks. Capability-by-capability:
   VM. The native pointer comes from Rust's `RegisterNatives` registry, and the
   C++ text-input object builder/forwarder was removed.
 - The AGDK `InputConnection` object callbacks and other GameActivity lifecycle
-  callbacks remain on the compatibility VM and are the next object-driver
-  migration slice.
+  callbacks were subsequently migrated to Rust; the companion VM was removed on
+  2026-12-29.
 
 ### B.1 Descriptor verification
 
@@ -390,7 +448,8 @@ specification, in `tools/`):
 - `tools/dex_methods.py` — parse `classes*.dex` from the APKs the client already
   supplies, dump class → (method, descriptor, ACC_STATIC).
 - `tools/check_hook_descriptors.py` — compare the Rust hook registry (dumped via
-  a `jnivm` debug API mirroring today's `--dump-classes`) against the dex:
+  a `jnivm` diagnostic API, since the former `--dump-classes` companion-VM dump
+  was removed) against the dex:
   existence, descriptor equality, static-vs-instance match. Every ported hook
   must appear in the dex; every dex method Roblox reached (from the observed
   surface) must have a hook or a recorded "answered with nothing" decision
@@ -422,10 +481,11 @@ removed MCP/bionic linker and is intentionally not retained as current work.
 The current project-owned native build path is `roblox-abi` and
 `roblox-jni-bridge` → `roblox-native-sys` → CMake targets documented in §A.0.
 `roblox-abi/build.rs` links `roblox_liblog`; `roblox-jni-bridge/build.rs` links
-`roblox_jni_shim`, `roblox_liblog`, `jnivm`, and `logger`. The native C++ VM is
-also pulled from `third_party/libjnivm`. The `roblox_runtime::jni` facade
-re-exports the in-repo package `roblox-jni-bridge`; it has not been renamed.
-`jni-sys` is a separate Rust dependency used for JNI ABI types.
+`roblox_jni_shim` and `roblox_liblog`. There is no native C++ VM dependency and
+no `third_party/libjnivm` checkout; `crates/jnivm` is the Rust JVM surface. The
+`roblox_runtime::jni` facade re-exports the in-repo package `roblox-jni-bridge`;
+it has not been renamed. `jni-sys` is a separate Rust dependency used for JNI ABI
+types.
 
 There is no current `roblox-linker-sys` crate, linker C++ shim, `cpp-compat`
 Cargo feature, or `rust-compat` Cargo feature. Do not use those names as live
@@ -459,8 +519,9 @@ old path and its build edge.
      policy, then compare behavior against APK imports and the old source.
   3. Verify Rust AAudio exports against the actual symbol table and call sites;
      Rust source presence alone does not prove the native path is unused.
-  4. Verify capture and microphone policy through the Rust capture path, then
-     port descriptor-confirmed Java audio hooks from `audio_classes.cpp`.
+  4. Verify capture and microphone policy through the Rust capture path; the
+     Java audio hooks have moved to `crates/jni-bridge/src/hooks/audio.rs` and
+     remain subject to live parity checks.
   5. Port or explicitly disposition native audio tests and probes; retain Rust
      lifecycle, callback/error, symbol-table, backend-selection, and
      capture-policy coverage.
@@ -473,9 +534,10 @@ old path and its build edge.
   and service hooks in dependency order; keep service state in its current Rust
   owner crates. Retain the public `roblox_runtime::jni` facade.
 
-- **P2 — single Rust VM (pending).** Remove the companion VM, mirrored
-  registrations, shim exports, and libjnivm dependency only after startup, APK
-  `JNI_OnLoad`, hook registration, callbacks, and shutdown use one Rust VM.
+- **P2 — single Rust VM (completed 2026-12-29 for the JNI VM).** The companion
+  VM, cross-VM reference/frame fallbacks, and libjnivm dependency have been
+  removed. Startup, `JNI_OnLoad`, hook registration, and callbacks use the Rust
+  VM; live runtime parity verification remains outstanding.
 
 - **P3 — ABI and platform ports (pending).** Move reached native symbols to
   `crates/abi`, `crates/android`, `crates/linker`, `crates/audio`, and
@@ -569,10 +631,10 @@ trampoline and compare against the same call on host libc semantics).
 
 The intended hook boundary is `jnivm` for VM lifecycle,
 `roblox-jni-bridge` for JNI integration, and subsystem crates for platform
-behavior. The implementation still creates a companion C++ VM and many hooks
-remain native, so that boundary is not yet realized end to end. No
-`roblox-framework` crate is needed; its former path bridge has moved into
-`roblox-android`.
+behavior. The JNI VM and hook layer now follows that boundary with a single Rust
+VM; C++ remains in the separate ABI, logging, audio, and narrow host-ABI helper
+targets. No `roblox-framework` crate is needed; its former path bridge has moved
+into `roblox-android`.
 
 The remaining linker and variadic-ABI implementation details are tracked in
 §C and §Variadic. JNI descriptors must match the supplied APK dex where

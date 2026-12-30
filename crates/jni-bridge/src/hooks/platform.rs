@@ -46,6 +46,20 @@ fn install_platform_methods(vm: &Vm) -> Result<(), String> {
     let context = vm
         .register_class("android/content/Context")
         .map_err(|error| error.to_string())?;
+    install_instance_builtin(
+        vm,
+        context,
+        "checkSelfPermission",
+        "(Ljava/lang/String;)I",
+        context_check_permission,
+    )?;
+    install_instance_builtin(
+        vm,
+        context,
+        "checkPermission",
+        "(Ljava/lang/String;II)I",
+        context_check_permission,
+    )?;
     let application = vm
         .register_class("android/app/Application")
         .map_err(|error| error.to_string())?;
@@ -53,6 +67,20 @@ fn install_platform_methods(vm: &Vm) -> Result<(), String> {
         .register_class("android/app/Activity")
         .map_err(|error| error.to_string())?;
     for class in [application, activity] {
+        install_instance_builtin(
+            vm,
+            class,
+            "checkSelfPermission",
+            "(Ljava/lang/String;)I",
+            context_check_permission,
+        )?;
+        install_instance_builtin(
+            vm,
+            class,
+            "checkPermission",
+            "(Ljava/lang/String;II)I",
+            context_check_permission,
+        )?;
         install_instance_builtin(
             vm,
             class,
@@ -302,6 +330,20 @@ fn context_get_shared_preferences(
     JniValue::Object(Some(object))
 }
 
+fn context_check_permission(
+    vm: &Vm,
+    _receiver: Option<jnivm::ObjectId>,
+    args: &[JniValue],
+) -> JniValue {
+    const RECORD_AUDIO: &str = "android.permission.RECORD_AUDIO";
+    let result = if java_string_arg(vm, args, 0).as_deref() == Some(RECORD_AUDIO) {
+        -1
+    } else {
+        0
+    };
+    JniValue::Int(result)
+}
+
 fn preferences_edit(vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
     let Some(owner_id) = receiver else {
         return JniValue::Object(None);
@@ -518,18 +560,18 @@ fn ensure_preference_store(state: &mut PreferenceState, name: &str) {
         return;
     }
     let mut values = HashMap::new();
-    if let Some(path) = preference_path(name) {
-        if let Ok(content) = fs::read_to_string(path) {
-            for line in content.lines() {
-                let mut parts = line.splitn(3, '\t');
-                if parts.next() != Some("S") {
-                    continue;
-                }
-                let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                values.insert(key.to_owned(), unescape_preference(value));
+    if let Some(path) = preference_path(name)
+        && let Ok(content) = fs::read_to_string(path)
+    {
+        for line in content.lines() {
+            let mut parts = line.splitn(3, '\t');
+            if parts.next() != Some("S") {
+                continue;
             }
+            let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            values.insert(key.to_owned(), unescape_preference(value));
         }
     }
     state.stores.insert(name.to_owned(), values);
@@ -724,7 +766,7 @@ fn render_fmod_pcm(
     let copied = queue.try_copy(bytes);
     for (sample, pair) in output
         .iter_mut()
-        .zip(bytes[..copied - copied % 2].chunks_exact(2))
+        .zip(bytes[..copied - copied % 2].as_chunks::<2>().0.iter())
     {
         *sample = f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0;
     }
@@ -898,14 +940,13 @@ fn fmod_audio_device_close(
     receiver: Option<jnivm::ObjectId>,
     _args: &[JniValue],
 ) -> JniValue {
-    if let Some(receiver) = receiver {
-        if let Some(device) = fmod_devices()
+    if let Some(receiver) = receiver
+        && let Some(device) = fmod_devices()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&(vm as *const Vm as usize, receiver))
-        {
-            device.close();
-        }
+    {
+        device.close();
     }
     JniValue::Void
 }

@@ -618,10 +618,10 @@ fn rust_surface_ref(make_new: bool) -> Result<*mut c_void, String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if make_new || guard.is_none() {
         let next = jnivm::new_global_opaque_object("android/view/Surface")?;
-        if let Some(old) = guard.replace(next as usize) {
-            if let Some(vm) = jnivm::process_vm() {
-                let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(old as u64));
-            }
+        if let Some(old) = guard.replace(next as usize)
+            && let Some(vm) = jnivm::process_vm()
+        {
+            let _ = vm.delete_global_ref(jnivm::ObjectId::from_raw(old as u64));
         }
     }
     Ok(guard.expect("surface ref initialized") as *mut c_void)
@@ -741,9 +741,9 @@ pub unsafe fn pass_mouse_wheel(
 ///
 /// `android::input::report_touchscreen` is the only caller and owns the
 /// policy — the seat's answer, and what `RBX_RUNTIME_INPUT_TOUCH` and
-/// `RBX_RUNTIME_NO_TOUCH` do to it. This is only the wire. Nothing on the C
-/// side reads it after startup; see `roblox_set_touchscreen_present` in
-/// `crates/native-sys/native/init_params.cpp` for why that is ordering rather than policy.
+/// `RBX_RUNTIME_NO_TOUCH` do to it. This is only the wire into Rust-owned
+/// runtime state; `DeviceParams`/`PlatformParams` construction snapshots it, so
+/// reporting must happen before engine initialization.
 pub fn set_touchscreen_present(present: bool) {
     crate::hooks::set_touchscreen_present(present);
 }
@@ -1173,7 +1173,11 @@ pub fn test_focus_textbox(handle: i64, text: &str, info: RawTextBoxInfo) {
             return_key_type: info.return_key_type,
             manual_focus_release: info.manual_focus_release,
             text_wrapped: info.text_wrapped,
-            z14: info.z14,
+            editable: info.editable,
+            padding_left: info.padding_left,
+            padding_top: info.padding_top,
+            padding_right: info.padding_right,
+            padding_bottom: info.padding_bottom,
         }),
     );
 }
@@ -1207,7 +1211,11 @@ mod tests {
                 return_key_type: 11,
                 manual_focus_release: 0,
                 text_wrapped: 1,
-                z14: 1,
+                editable: 0,
+                padding_left: 0.0,
+                padding_top: 0.0,
+                padding_right: 0.0,
+                padding_bottom: 0.0,
             },
         );
 
@@ -1229,7 +1237,11 @@ mod tests {
                 return_key_type: 11,
                 manual_focus_release: 0,
                 text_wrapped: 1,
-                z14: 1,
+                editable: 0,
+                padding_left: 0.0,
+                padding_top: 0.0,
+                padding_right: 0.0,
+                padding_bottom: 0.0,
             })
         );
 

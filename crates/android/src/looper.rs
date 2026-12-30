@@ -138,9 +138,7 @@ pub fn prepare_for_current_thread() -> bool {
 /// command and input descriptors. Returning the Android poll result lets the
 /// embedding event loop decide whether to schedule another immediate pass.
 pub fn poll_for_current_thread(timeout_ms: c_int) -> Option<c_int> {
-    if for_thread().is_none() {
-        return None;
-    }
+    for_thread()?;
     Some(poll_once(
         timeout_ms,
         std::ptr::null_mut(),
