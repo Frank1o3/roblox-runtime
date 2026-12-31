@@ -8,7 +8,7 @@ const PROTOCOL: &str = "PermissionsProtocol";
 const MICROPHONE: &str = "MICROPHONE_ACCESS";
 // The Android and WebRTC capture surfaces are implemented in roblox-runtime.
 // Capture still opens only when an audio recorder starts recording.
-const SUPPORTED: [&str; 2] = ["LOCAL_NETWORK", MICROPHONE];
+const SUPPORTED: [&str; 1] = ["LOCAL_NETWORK"];
 
 fn uses_dual_response(requested: bool, protocol: &str) -> bool {
     requested && protocol == PROTOCOL
