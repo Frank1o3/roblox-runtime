@@ -8,6 +8,16 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 
 use std::sync::{Mutex, Once, OnceLock};
 
+static MICROPHONE_PERMISSION_GRANTED: AtomicBool = AtomicBool::new(false);
+
+pub fn microphone_permission_granted() -> bool {
+    MICROPHONE_PERMISSION_GRANTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_microphone_permission_granted(granted: bool) {
+    MICROPHONE_PERMISSION_GRANTED.store(granted, std::sync::atomic::Ordering::Release);
+}
+
 fn attached_thread_env(vm: &Vm) -> ThreadEnv {
     vm.get_env().unwrap_or_else(|| vm.attach_current_thread())
 }

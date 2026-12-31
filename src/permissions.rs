@@ -6,9 +6,9 @@ use std::ffi::c_void;
 
 const PROTOCOL: &str = "PermissionsProtocol";
 const MICROPHONE: &str = "MICROPHONE_ACCESS";
-// Keep microphone input disabled until the runtime's WebRTC/AAudio capture
-// integration is ready. Other supported permissions continue to work.
-const SUPPORTED: [&str; 1] = ["LOCAL_NETWORK"];
+// The Android and WebRTC capture surfaces are implemented in roblox-runtime.
+// Capture still opens only when an audio recorder starts recording.
+const SUPPORTED: [&str; 2] = ["LOCAL_NETWORK", MICROPHONE];
 
 fn uses_dual_response(requested: bool, protocol: &str) -> bool {
     requested && protocol == PROTOCOL
@@ -72,6 +72,37 @@ fn compute_response(method: &str, request: &str) -> String {
         _ => serde_json::json!({ "status": "DENIED", "missingPermissions": [MICROPHONE] }),
     };
     response.to_string()
+}
+
+fn record_permission_response(method: &str, request: &str, response: &str) {
+    if !matches!(method, "HasPermissions" | "PermissionsRequest") {
+        return;
+    }
+    let requested_microphone = serde_json::from_str::<serde_json::Value>(request)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("permissions")
+                .and_then(serde_json::Value::as_array)
+                .map(|permissions| {
+                    permissions
+                        .iter()
+                        .any(|permission| permission.as_str() == Some(MICROPHONE))
+                })
+        });
+    if requested_microphone != Some(true) {
+        return;
+    }
+    let granted = serde_json::from_str::<serde_json::Value>(response)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(|status| status == "AUTHORIZED")
+        })
+        .unwrap_or(false);
+    roblox_jni_bridge::set_microphone_permission_granted(granted);
 }
 
 #[derive(Clone, Copy)]
@@ -199,11 +230,14 @@ fn async_handler_run(
         None
     };
 
+    let previous_microphone_permission = roblox_jni_bridge::microphone_permission_granted();
+    record_permission_response(entry.method, &payload, &response_json);
     if let Err(error) = deliver_response(entry.dual, PROTOCOL, publish_delivery, || {
         // SAFETY: all references were created on this attached JNI thread and
         // the native is the engine's registered async-response method.
         unsafe { respond_fn(env, class, id_ref, resp_ref) };
     }) {
+        roblox_jni_bridge::set_microphone_permission_granted(previous_microphone_permission);
         eprintln!("[runtime-permissions] async response delivery failed: {error}");
         return jnivm::JniValue::Void;
     }

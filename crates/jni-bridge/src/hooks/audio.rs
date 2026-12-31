@@ -446,16 +446,9 @@ fn audio_record_session_id(_: &Vm, _: Option<jnivm::ObjectId>, _: &[JniValue]) -
     JniValue::Int(0)
 }
 
-fn audio_capture_target() -> String {
-    host_audio_devices()
-        .into_iter()
-        .find(|device| device.is_source && device.is_default)
-        .map_or_else(String::new, |device| device.node_name)
-}
-
 fn open_capture(rate: i32, channels: u16) -> Result<CaptureStream, String> {
     CaptureStream::open(
-        &audio_capture_target(),
+        "",
         CaptureRequest {
             sample_rate: Some(rate as u32),
             channels: Some(channels),
@@ -465,6 +458,10 @@ fn open_capture(rate: i32, channels: u16) -> Result<CaptureStream, String> {
 }
 
 fn audio_record_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue]) -> JniValue {
+    if !microphone_permission_granted() {
+        eprintln!("[audio] AudioRecord start refused: microphone permission is not granted");
+        return JniValue::Void;
+    }
     let Some(record) = android_audio_record(vm, receiver) else {
         return JniValue::Void;
     };
@@ -531,22 +528,13 @@ fn audio_record_read(vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniValu
     if samples == 0 || address == 0 {
         return JniValue::Int(0);
     }
-    let mut pcm = vec![0.0_f32; samples];
     let frames_wait = (samples / usize::from(channels)).max(1);
     let timeout = Duration::from_secs_f64(frames_wait as f64 / sample_rate as f64);
-    let read = capture.read_blocking(&mut pcm, timeout + Duration::from_millis(8));
-    let count = read.min(samples);
     // SAFETY: the VM's DirectByteBuffer stores the caller-provided address and
     // capacity; count is bounded by both the request and that capacity.
-    let dst = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, count * 2) };
-    for (sample, bytes) in pcm[..count]
-        .iter()
-        .zip(dst.as_chunks_mut::<2>().0.iter_mut())
-    {
-        let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        bytes.copy_from_slice(&value.to_le_bytes());
-    }
-    JniValue::Int((count * 2) as i32)
+    let dst = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, samples * 2) };
+    let read = capture.read_s16le_blocking(dst, timeout + Duration::from_millis(8));
+    JniValue::Int(read.min(samples * 2) as i32)
 }
 
 static WEBRTC_SPEAKER_MUTED: AtomicBool = AtomicBool::new(false);
@@ -765,36 +753,31 @@ struct WebRtcAudioRecord {
     sample_rate: AtomicU32,
     channels: AtomicU32,
     buffer: Mutex<Option<Box<[u8]>>>,
-    capture: Mutex<Option<CaptureStream>>,
     running: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
-    global_receiver: Mutex<Option<jnivm::ObjectId>>,
+}
+
+struct WebRtcCaptureWorkerGuard {
+    record: Arc<WebRtcAudioRecord>,
+    receiver: jnivm::ObjectId,
+}
+
+impl Drop for WebRtcCaptureWorkerGuard {
+    fn drop(&mut self) {
+        self.record.running.store(false, Ordering::Release);
+        if let Some(vm) = jnivm::process_vm() {
+            let _ = vm.delete_global_ref(self.receiver);
+        }
+    }
 }
 
 impl WebRtcAudioRecord {
     fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        let mut joined = true;
         if let Some(worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
             if worker.thread().id() != std::thread::current().id() {
                 let _ = worker.join();
-            } else {
-                joined = false;
             }
-        }
-        self.capture
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if joined
-            && let Some(receiver) = self
-                .global_receiver
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            && let Some(vm) = jnivm::process_vm()
-        {
-            let _ = vm.delete_global_ref(receiver);
         }
     }
 }
@@ -872,10 +855,8 @@ fn webrtc_record_create(vm: &Vm, _: Option<jnivm::ObjectId>, args: &[JniValue]) 
                 sample_rate: AtomicU32::new(AUDIO_DEFAULT_RATE),
                 channels: AtomicU32::new(1),
                 buffer: Mutex::new(None),
-                capture: Mutex::new(None),
                 running: AtomicBool::new(false),
                 worker: Mutex::new(None),
-                global_receiver: Mutex::new(None),
             }),
         );
     JniValue::Object(Some(object))
@@ -955,11 +936,26 @@ fn webrtc_record_init(vm: &Vm, receiver: Option<jnivm::ObjectId>, args: &[JniVal
 }
 
 fn webrtc_record_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue]) -> JniValue {
+    if !microphone_permission_granted() {
+        eprintln!("[audio] WebRtcAudioRecord start refused: microphone permission is not granted");
+        return JniValue::Boolean(false);
+    }
     let Some(record) = webrtc_record(vm, receiver) else {
         return JniValue::Boolean(false);
     };
     if record.running.load(Ordering::Acquire) {
         return JniValue::Boolean(true);
+    }
+    if let Some(worker) = record
+        .worker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        if worker.thread().id() == std::thread::current().id() {
+            return JniValue::Boolean(false);
+        }
+        let _ = worker.join();
     }
     if record
         .buffer
@@ -994,55 +990,48 @@ fn webrtc_record_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue
             return JniValue::Boolean(false);
         }
     };
-    *record
-        .global_receiver
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(global_receiver);
-    *record.capture.lock().unwrap_or_else(|p| p.into_inner()) = Some(capture);
     record.running.store(true, Ordering::Release);
     let worker_record = Arc::clone(&record);
-    *record.worker.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(std::thread::spawn(move || {
-            let samples_len = (rate as usize / 100).max(1) * channels as usize;
-            let mut samples = vec![0.0f32; samples_len];
+    let worker_receiver = global_receiver;
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("roblox-webrtc-capture".into())
+        .spawn(move || {
+            let _cleanup = WebRtcCaptureWorkerGuard {
+                record: Arc::clone(&worker_record),
+                receiver: worker_receiver,
+            };
+            let mut capture = capture;
+            let Some(env) = jnivm::current_env() else {
+                eprintln!("[audio] WebRtcAudioRecord worker could not attach to the Rust VM");
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let mut buffer_guard = worker_record
+                .buffer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(buffer) = buffer_guard.as_mut() else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let buffer_len = buffer.len();
+            let _ = ready_tx.send(true);
+            let mut filled = 0;
             while worker_record.running.load(Ordering::Acquire) {
-                let read = {
-                    let mut capture = worker_record
-                        .capture
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    capture.as_mut().map_or(0, |capture| {
-                        capture.read_blocking(&mut samples, Duration::from_millis(20))
-                    })
-                };
-                if read == 0 {
+                let read = capture.read_s16le(&mut buffer[filled..]);
+                filled += read;
+                if filled < buffer_len {
+                    if read == 0 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                     continue;
                 }
                 let muted =
                     WEBRTC_MIC_MUTED.load(Ordering::Acquire) || VOICE_MUTED.load(Ordering::Acquire);
-                let count = {
-                    let mut guard = worker_record
-                        .buffer
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let Some(buffer) = guard.as_mut() else { break };
-                    let count = read.min(buffer.len() / 2);
-                    for (sample, bytes) in samples[..count]
-                        .iter()
-                        .zip(buffer[..count * 2].as_chunks_mut::<2>().0.iter_mut())
-                    {
-                        let value = if muted {
-                            0
-                        } else {
-                            (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
-                        };
-                        bytes.copy_from_slice(&value.to_le_bytes());
-                    }
-                    count
-                };
-                let Some(env) = jnivm::current_env() else {
-                    break;
-                };
+                if muted {
+                    buffer.fill(0);
+                }
                 type Data = unsafe extern "system" fn(
                     *mut std::ffi::c_void,
                     *mut std::ffi::c_void,
@@ -1057,12 +1046,36 @@ fn webrtc_record_start(vm: &Vm, receiver: Option<jnivm::ObjectId>, _: &[JniValue
                     data(
                         env,
                         global_receiver.raw() as usize as *mut std::ffi::c_void,
-                        (count * 2) as i32,
+                        buffer_len as i32,
                         worker_record.native_handle,
                     )
                 };
+                filled = 0;
             }
-        }));
+        });
+    let worker = match spawned {
+        Ok(worker) => worker,
+        Err(error) => {
+            record.running.store(false, Ordering::Release);
+            let _ = vm.delete_global_ref(global_receiver);
+            eprintln!("[audio] WebRtcAudioRecord worker could not start: {error}");
+            return JniValue::Boolean(false);
+        }
+    };
+    *record.worker.lock().unwrap_or_else(|p| p.into_inner()) = Some(worker);
+    if !ready_rx.recv().unwrap_or(false) {
+        record.running.store(false, Ordering::Release);
+        if let Some(worker) = record
+            .worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = worker.join();
+        }
+        eprintln!("[audio] WebRtcAudioRecord worker failed to initialise");
+        return JniValue::Boolean(false);
+    }
     eprintln!("[audio] WebRtcAudioRecord opened microphone capture");
     JniValue::Boolean(true)
 }

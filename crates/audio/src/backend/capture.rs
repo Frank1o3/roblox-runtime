@@ -147,13 +147,13 @@ impl SampleRing {
         self.written.store(end, Ordering::Release);
     }
 
-    /// Copy whatever is available into `dst`; returns samples copied (not
+    /// Copy available samples through `store`; returns samples copied (not
     /// necessarily a whole number of frames — callers round down).
-    fn read(&self, dst: &mut [f32]) -> usize {
+    fn read_with(&self, len: usize, mut store: impl FnMut(usize, f32)) -> usize {
         let written = self.written.load(Ordering::Acquire);
         let oldest_available = written.saturating_sub(self.capacity as u64);
         let mut next_read = self.read.load(Ordering::Relaxed).max(oldest_available);
-        let available = written.saturating_sub(next_read).min(dst.len() as u64) as usize;
+        let available = written.saturating_sub(next_read).min(len as u64) as usize;
         let mut copied = 0;
 
         while copied < available {
@@ -175,13 +175,29 @@ impl SampleRing {
                 break;
             }
 
-            dst[copied] = f32::from_bits(bits);
+            store(copied, f32::from_bits(bits));
             copied += 1;
             next_read = next_read.saturating_add(1);
         }
 
         self.read.store(next_read, Ordering::Release);
         copied
+    }
+
+    /// Copy whatever is available into `dst`; returns samples copied (not
+    /// necessarily a whole number of frames — callers round down).
+    fn read(&self, dst: &mut [f32]) -> usize {
+        self.read_with(dst.len(), |index, sample| dst[index] = sample)
+    }
+
+    /// Copy available samples as little-endian signed 16-bit PCM without an
+    /// intermediate float buffer.
+    fn read_s16le(&self, dst: &mut [u8]) -> usize {
+        let samples = dst.len() / 2;
+        self.read_with(samples, |index, sample| {
+            let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            dst[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }) * 2
     }
 
     /// Used by the AAudio input surface (blocking read pacing) and by tests;
@@ -304,11 +320,34 @@ impl CaptureStream {
         self.live.as_ref().map_or(0, |l| l.ring.read(dst))
     }
 
+    /// Non-blocking pull of interleaved little-endian signed 16-bit PCM. This
+    /// is the format Android's `AudioRecord` and WebRTC consume, so callers do
+    /// not need a temporary float allocation on every read.
+    pub fn read_s16le(&mut self, dst: &mut [u8]) -> usize {
+        self.live.as_ref().map_or(0, |l| l.ring.read_s16le(dst))
+    }
+
     /// Blocking pull with a deadline, for ordinary threads only.
     pub fn read_blocking(&mut self, dst: &mut [f32], timeout: Duration) -> usize {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let got = self.read(dst);
+            if got > 0 {
+                return got;
+            }
+            if self.is_disconnected() || std::time::Instant::now() >= deadline {
+                return 0;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Blocking pull of interleaved little-endian signed 16-bit PCM. Returns
+    /// as soon as any samples are available or the deadline expires.
+    pub fn read_s16le_blocking(&mut self, dst: &mut [u8], timeout: Duration) -> usize {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let got = self.read_s16le(dst);
             if got > 0 {
                 return got;
             }
@@ -392,10 +431,17 @@ fn open_live(target: &str, request: CaptureRequest) -> Result<Live, CaptureOpenE
             };
             match stream {
                 Ok(stream) => {
-                    let _ = ready_tx.send(Ok(()));
-                    // Parked until `close` drops the sender.
-                    let _ = stop_rx.recv();
-                    drop(stream);
+                    match stream.play() {
+                        Ok(()) => {
+                            let _ = ready_tx.send(Ok(()));
+                            // Parked until `close` drops the sender.
+                            let _ = stop_rx.recv();
+                            drop(stream);
+                        }
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error.to_string()));
+                        }
+                    }
                 }
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));

@@ -336,12 +336,12 @@ fn context_check_permission(
     args: &[JniValue],
 ) -> JniValue {
     const RECORD_AUDIO: &str = "android.permission.RECORD_AUDIO";
-    let result = if java_string_arg(vm, args, 0).as_deref() == Some(RECORD_AUDIO) {
-        -1
-    } else {
-        0
-    };
-    JniValue::Int(result)
+    // Permission requests are answered by the runtime's PermissionsProtocol
+    // bridge. The supported microphone capability reaches this Android check
+    // only after the host runtime has authorised that protocol request.
+    let granted = java_string_arg(vm, args, 0).as_deref() != Some(RECORD_AUDIO)
+        || microphone_permission_granted();
+    JniValue::Int(if granted { 0 } else { -1 })
 }
 
 fn preferences_edit(vm: &Vm, receiver: Option<jnivm::ObjectId>, _args: &[JniValue]) -> JniValue {
